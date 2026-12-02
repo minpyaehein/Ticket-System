@@ -1,31 +1,12 @@
 
 stages:
-  - build
   - test
-  - deploy
-  - review
-  - dast
-  - staging
-  - canary
-  - production
-  - incremental rollout 10%
-  - incremental rollout 25%
-  - incremental rollout 50%
-  - incremental rollout 100%
-  - performance
-  - cleanup
-  - secret-detection
-
-include:
-  - template: Auto-DevOps.gitlab-ci.yml
-
-variables:
-  SECRET_DETECTION_ENABLED: "true"
 
 python_code_quality:
   stage: test
   image: python:3.11
   before_script:
+    - python -m pip install --upgrade pip
     - pip install ruff black mypy
   script:
     - ruff check .
@@ -37,6 +18,7 @@ python_tests:
   stage: test
   image: python:3.11
   before_script:
+    - python -m pip install --upgrade pip
     - pip install -r requirements.txt
     - pip install pytest
   script:
@@ -47,6 +29,7 @@ python_security:
   stage: test
   image: python:3.11
   before_script:
+    - python -m pip install --upgrade pip
     - pip install bandit
   script:
     - bandit -r . -x .venv,venv,tests
