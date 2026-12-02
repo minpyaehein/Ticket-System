@@ -21,7 +21,38 @@ stages:
 - performance
 - cleanup
 - secret-detection
+
+python_code_quality:
+  stage: test
+  image: python:3.11
+  before_script:
+    - pip install ruff black mypy
+  script:
+    - ruff check .
+    - black --check .
+    - mypy .
+  allow_failure: false
+
+python_tests:
+  stage: test
+  image: python:3.11
+  before_script:
+    - pip install -r requirements.txt
+    - pip install pytest
+  script:
+    - pytest -v --tb=short
+  allow_failure: false
+
+python_security:
+  stage: test
+  image: python:3.11
+  before_script:
+    - pip install bandit
+  script:
+    - bandit -r . -x .venv,venv,tests
+  allow_failure: false
 sast:
+
   stage: test
 include:
 - template: Auto-DevOps.gitlab-ci.yml
@@ -29,3 +60,15 @@ variables:
   SECRET_DETECTION_ENABLED: 'true'
 secret_detection:
   stage: secret-detection
+
+
+
+python_code_quality:
+  stage: test
+  image: python:3.11
+  before_script:
+    - pip install ruff black
+  script:
+    - ruff check .
+    - black --check .
+  allow_failure: true
