@@ -48,6 +48,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 
+_EMPTY_TEXT = ""
+
 BASE_DIR = Path(__file__).resolve().parent
 # Load the project-local .env even when Uvicorn is launched from another folder.
 load_dotenv(BASE_DIR / ".env")
@@ -391,7 +393,9 @@ class Ticket(Base):
     )
     priority: Mapped[str] = mapped_column(String(30), default="Medium", nullable=False)
     assigned: Mapped[str | None] = mapped_column(String(160))
-    date: Mapped[DateValue] = mapped_column(Date, default=DateValue.today, nullable=False)
+    date: Mapped[DateValue] = mapped_column(
+    Date, default=DateValue.today, nullable=False
+    )   
     due_date: Mapped[DateValue | None] = mapped_column(Date)
     attachment_reference: Mapped[str | None] = mapped_column(String(500))
     created_by_id: Mapped[int | None] = mapped_column(
@@ -2468,7 +2472,7 @@ def put_email_settings(
                 ),
             )
     if data["authentication"] == "No authentication":
-        data["smtp_password"] = str()  # noqa: UP018.
+        data["smtp_password"] = _EMPTY_TEXT
         data["smtp_username"] = ""
     elif not data.get("smtp_password"):
         data["smtp_password"] = settings.get("smtp_password", "")
@@ -3436,8 +3440,10 @@ def _template_context(
             else (customer.customer_name if customer else "Customer")
         ),
       "recipient_email": (
-            (recipient.email if recipient else (customer.email if customer else "")) or ""
-        ),
+                recipient.email
+                if recipient
+                else (customer.email if customer else "")
+        ) or "",
         "event_label": EMAIL_EVENT_LABELS.get(
             event_key, event_key.replace("_", " ").title()
         ),
