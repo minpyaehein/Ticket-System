@@ -47,6 +47,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 
+DataType = date
+_EMPTY_TEXT = ""
 BASE_DIR = Path(__file__).resolve().parent
 # Load the project-local .env even when Uvicorn is launched from another folder.
 load_dotenv(BASE_DIR / ".env")
@@ -183,8 +185,8 @@ class Project(Base):
     project_manager: Mapped[str | None] = mapped_column(String(160))
     status: Mapped[str] = mapped_column(String(50), default="Planning", nullable=False)
     date: Mapped[date | None] = mapped_column(Date)
-    start_date: Mapped[date | None] = mapped_column(Date)
-    end_date: Mapped[date | None] = mapped_column(Date)
+    start_date: Mapped[DataType | None] = mapped_column(Date)
+    end_date: Mapped[DataType | None] = mapped_column(Date)
     description: Mapped[str | None] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -391,7 +393,7 @@ class Ticket(Base):
     priority: Mapped[str] = mapped_column(String(30), default="Medium", nullable=False)
     assigned: Mapped[str | None] = mapped_column(String(160))
     date: Mapped[date] = mapped_column(Date, default=date.today, nullable=False)
-    due_date: Mapped[date | None] = mapped_column(Date)
+    due_date: Mapped[DataType | None] = mapped_column(Date)
     attachment_reference: Mapped[str | None] = mapped_column(String(500))
     created_by_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.user_id", ondelete="SET NULL")
@@ -1244,15 +1246,17 @@ def _team_agents(db: Session, team_id: int | None) -> list[User]:
     linked_ids = select(UserTeamMembership.user_id).where(
         UserTeamMembership.team_id == team_id
     )
-    return db.scalars(
-        select(User)
-        .where(
-            User.role == "agent",
-            User.active.is_(True),
-            or_(User.team_id == team_id, User.user_id.in_(linked_ids)),
-        )
-        .order_by(User.user_id)
-    ).all()
+    return list(
+        db.scalars(
+            select(User)
+            .where(
+                User.role == "agent",
+                User.active.is_(True),
+                or_(User.team_id == team_id, User.user_id.in_(linked_ids)),
+            )
+            .order_by(User.user_id)
+        ).all()
+    )
 
 
 def _ticket_access_agents(db: Session, ticket: Ticket) -> list[User]:
@@ -1384,11 +1388,12 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             )
         ).all()
         service_codes = [link.code_id for link in links]
-        service_names = [
-            db.get(ServiceCatalog, code).name
-            for code in service_codes
-            if db.get(ServiceCatalog, code)
-        ]
+        service_names = []
+        for code in service_codes:
+            service = db.get(ServiceCatalog, code)
+            if service is not None:
+                service_names.append(service.name)
+
         item.update(
             customer_name=customer.customer_name if customer else "—",
             project_name=project.project_name if project else "—",
@@ -1426,17 +1431,18 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
         service = (
             db.get(ServiceCatalog, item.get("code_id")) if item.get("code_id") else None
         )
-        links = db.scalars(
+        team_links = db.scalars(
             select(TeamServiceLink).where(TeamServiceLink.team_id == item["team_id"])
         ).all()
-        all_codes = [link.code_id for link in links]
+        all_codes = [link.code_id for link in team_links]
         if item.get("code_id") and item["code_id"] not in all_codes:
             all_codes.insert(0, item["code_id"])
-        names = [
-            db.get(ServiceCatalog, code).name
-            for code in all_codes
-            if db.get(ServiceCatalog, code)
-        ]
+        names = []
+        for code in all_codes:
+            service = db.get(ServiceCatalog, code)
+            if service is not None:
+                names.append(service.name)
+
         item["service_name"] = service.name if service else "—"
         item["service_names"] = (
             ", ".join(names) if names else (service.name if service else "—")
@@ -1627,8 +1633,8 @@ def lookups(
             )
             .order_by(ServiceCatalog.request_order)
         ).all()
-        users = []
-        teams = []
+        users: list[User] = []
+        teams: list[Team] = []
     else:
         projects = db.scalars(
             select(Project)
@@ -1648,10 +1654,12 @@ def lookups(
             .where(ServiceCatalog.active.is_(True))
             .order_by(ServiceCatalog.request_order)
         ).all()
-        users = db.scalars(
-            select(User).where(User.active.is_(True)).order_by(User.fullname)
-        ).all()
-        teams = (
+        users = list(
+            db.scalars(
+                select(User).where(User.active.is_(True)).order_by(User.fullname)
+            ).all()
+        )
+        teams = list(
             db.scalars(
                 select(Team).where(Team.active.is_(True)).order_by(Team.team_name)
             ).all()
@@ -1730,7 +1738,7 @@ def dashboard_stats(
             if t.assigned and t.assigned.casefold() == str(actor["fullname"]).casefold()
         )
 
-    def active_record_count(model: type[Base], primary_key: str) -> int:
+    def active_record_count(model: type[Any], primary_key: str) -> int:
         """Count active records for dashboard KPIs, excluding deactivated rows."""
         pk_column = getattr(model, primary_key)
         return int(
@@ -2457,7 +2465,7 @@ def put_email_settings(
                 ),
             )
     if data["authentication"] == "No authentication":
-        data["smtp_password"] = ""
+        data["smtp_password"] = _EMPTY_TEXT
         data["smtp_username"] = ""
     elif not data.get("smtp_password"):
         data["smtp_password"] = settings.get("smtp_password", "")
@@ -3425,7 +3433,8 @@ def _template_context(
             else (customer.customer_name if customer else "Customer")
         ),
         "recipient_email": (
-            recipient.email if recipient else (customer.email if customer else "")
+            (recipient.email if recipient else (customer.email if customer else ""))
+            or ""
         ),
         "event_label": EMAIL_EVENT_LABELS.get(
             event_key, event_key.replace("_", " ").title()
@@ -3454,7 +3463,7 @@ def _template_context(
             if customer and customer.contact_name
             else (customer.customer_name if customer else "—")
         ),
-        "requester_email": customer.email if customer else "",
+        "requester_email": (customer.email if customer else "") or "",
         "priority": ticket.priority or "—",
         "due_date": ticket.due_date.isoformat() if ticket.due_date else "Not set",
         "ticket_url": (
@@ -3504,9 +3513,11 @@ def parse_email_template(
 
 
 def _active_admin_users(db: Session) -> list[User]:
-    return db.scalars(
-        select(User).where(User.role == "admin", User.active.is_(True))
-    ).all()
+    return list(
+        db.scalars(
+            select(User).where(User.role == "admin", User.active.is_(True))
+        ).all()
+    )
 
 
 def _ticket_customer_user(db: Session, ticket: Ticket) -> User | None:
@@ -4416,7 +4427,7 @@ def create_ticket_reply(
 
 
 # ---------- Database-backed CRUD for every ERD module ----------
-RESOURCE_MODELS: dict[str, type[Base]] = {
+RESOURCE_MODELS: dict[str, type[Any]] = {
     "tickets": Ticket,
     "customers": Customer,
     "contacts": Contact,
@@ -5117,7 +5128,7 @@ def validate_customer_relationships(
         ):
             related_id = value(key)
             if related_id:
-                related = db.get(model, related_id)
+                related: Any = db.get(model, related_id)
                 if not related:
                     raise HTTPException(
                         status_code=422,
@@ -5825,7 +5836,7 @@ def create_resource(
             )
         # Related records are optional; when supplied, they must belong to the signed-in
         # customer.
-        for key, model in (
+        for key, related_model in (
             ("project_id", Project),
             ("contact_id", Contact),
             ("contract_id", Contract),
@@ -5833,8 +5844,8 @@ def create_resource(
         ):
             related_id = data.get(key)
             if related_id:
-                related = db.get(model, related_id)
-                if not related or related.customer_id != cust_id:
+                related = db.get(related_model, related_id)
+                if not related or getattr(related, "customer_id", None) != cust_id:
                     raise HTTPException(
                         status_code=422,
                         detail=(
@@ -6325,7 +6336,7 @@ def update_resource(
             linked_user.fullname = (
                 str(row.contact_name or row.customer_name).strip() or row.customer_name
             )
-            linked_user.email = (row.email or old_customer_email).strip().lower()
+            linked_user.email = (row.email or old_customer_email or "").strip().lower()
             linked_user.active = bool(row.active)
         elif row.email:
             # Older Customer profiles may pre-date automatic login creation.
@@ -6747,14 +6758,16 @@ def delete_resource(
         ).all()
 
         # A customer portal account is linked to its organization by email.
-        customer_users = []
+        customer_users: list[User] = []
         if row.email:
-            customer_users = db.scalars(
-                select(User).where(
-                    func.lower(User.role) == "customer",
-                    func.lower(User.email) == row.email.strip().lower(),
-                )
-            ).all()
+            customer_users = list(
+                db.scalars(
+                    select(User).where(
+                        func.lower(User.role) == "customer",
+                        func.lower(User.email) == row.email.strip().lower(),
+                    )
+                ).all()
+            )
         customer_user_ids = [user.user_id for user in customer_users]
 
         reply_conditions = []
@@ -7421,7 +7434,7 @@ def seed_database() -> None:
                             "authentication": "Username and password",
                             "allow_self_signed_certificate": False,
                             "smtp_username": "",
-                            "smtp_password": "",
+                            "smtp_password": _EMPTY_TEXT,
                             "from_name": "Golden Pride Support",
                             "from_email": "",
                             "reply_to_email": "",
@@ -7608,13 +7621,16 @@ def ensure_default_support_teams() -> None:
     db = SessionLocal()
     try:
         existing_names = {
-            name.casefold() for name in db.scalars(select(Team.team_name)).all()
+            name.casefold()
+            for name in db.scalars(select(Team.team_name)).all()
+            if name is not None
         }
         used_codes = {
             code.casefold()
             for code in db.scalars(
                 select(Team.team_code).where(Team.team_code.is_not(None))
             ).all()
+            if code is not None
         }
         added = False
         for code, name, description in defaults:
@@ -8053,41 +8069,45 @@ def run_customer_ticket_schedule_scan(
 ) -> dict[str, int]:
     """Run one-shot customer reminders and optional automatic closure policies."""
     now_utc = now_utc or datetime.utcnow()
-    pending_minutes = int(
-        cfg.get("pending_customer_reminder_minutes")
-        if cfg.get("pending_customer_reminder_minutes") is not None
-        else (
-            int(cfg["pending_customer_reminder_hours"]) * 60
-            if cfg.get("pending_customer_reminder_hours") is not None
-            else 5
-        )
-    )
-    resolution_minutes = int(
-        cfg.get("resolution_confirmation_reminder_minutes")
-        if cfg.get("resolution_confirmation_reminder_minutes") is not None
-        else (
-            int(cfg["resolution_confirmation_reminder_days"]) * 1440
-            if cfg.get("resolution_confirmation_reminder_days") is not None
-            else 5
-        )
-    )
-    auto_close_minutes = int(
-        cfg.get("auto_close_resolved_minutes")
-        if cfg.get("auto_close_resolved_minutes") is not None
-        else (
-            int(cfg["auto_close_resolved_days"]) * 1440
-            if cfg.get("auto_close_resolved_days") is not None
-            else 10
-        )
-    )
+
+    pending_legacy = cfg.get("pending_customer_reminder_hours")
+    resolution_legacy = cfg.get("resolution_confirmation_reminder_days")
+    auto_close_legacy = cfg.get("auto_close_resolved_days")
+
+    pending_minutes_value = cfg.get("pending_customer_reminder_minutes")
+    if pending_minutes_value is not None:
+        pending_minutes = int(pending_minutes_value)
+    elif pending_legacy is not None:
+        pending_minutes = int(pending_legacy) * 60
+    else:
+        pending_minutes = 5
+
+    resolution_minutes_value = cfg.get("resolution_confirmation_reminder_minutes")
+    if resolution_minutes_value is not None:
+        resolution_minutes = int(resolution_minutes_value)
+    elif resolution_legacy is not None:
+        resolution_minutes = int(resolution_legacy) * 1440
+    else:
+        resolution_minutes = 5
+
+    auto_close_minutes_value = cfg.get("auto_close_resolved_minutes")
+    if auto_close_minutes_value is not None:
+        auto_close_minutes = int(auto_close_minutes_value)
+    elif auto_close_legacy is not None:
+        auto_close_minutes = int(auto_close_legacy) * 1440
+    else:
+        auto_close_minutes = 10
+
     pending_minutes = max(1, min(43200, pending_minutes))
     resolution_minutes = max(1, min(43200, resolution_minutes))
     auto_close_minutes = max(0, min(129600, auto_close_minutes))
+
     counts = {
         "pending_customer_reminder": 0,
         "resolution_confirmation_reminder": 0,
         "auto_closed": 0,
     }
+
     rows = db.scalars(
         select(Ticket).where(
             Ticket.active.is_(True),
@@ -8101,9 +8121,11 @@ def run_customer_ticket_schedule_scan(
             ),
         )
     ).all()
+
     for ticket in rows:
         status = str(ticket.status or "").strip().lower()
         changed_at = ticket.status_changed_at or ticket.updated_at
+
         if changed_at and status in {
             "pending customer",
             "pending_customer",
@@ -8116,8 +8138,10 @@ def run_customer_ticket_schedule_scan(
             ):
                 notify_ticket_event(db, "pending_customer_reminder", ticket, None)
                 counts["pending_customer_reminder"] += 1
+
         if changed_at and status == "resolved":
             age = now_utc - changed_at
+
             if age >= timedelta(
                 minutes=resolution_minutes
             ) and not _ticket_has_event_notification(
@@ -8127,10 +8151,12 @@ def run_customer_ticket_schedule_scan(
                     db, "resolution_confirmation_reminder", ticket, None
                 )
                 counts["resolution_confirmation_reminder"] += 1
+
             if auto_close_minutes > 0 and age >= timedelta(minutes=auto_close_minutes):
                 ticket.status = "Closed"
                 ticket.status_changed_at = now_utc
                 ticket.updated_at = now_utc
+
                 log_action(
                     db,
                     None,
@@ -8144,7 +8170,9 @@ def run_customer_ticket_schedule_scan(
                     entity_id=ticket.ticket_id,
                     entity_label=ticket.ticket_code or f"TKT-{ticket.ticket_id}",
                 )
+
                 db.commit()
+
                 notify_ticket_event(
                     db,
                     "auto_closed",
@@ -8157,6 +8185,7 @@ def run_customer_ticket_schedule_scan(
                     ),
                 )
                 counts["auto_closed"] += 1
+
     return counts
 
 
@@ -8520,14 +8549,17 @@ def migrate_legacy_schema() -> None:
                         .order_by(UserTeamMembership.team_id)
                         .limit(1)
                     )
-                db.query(UserTeamMembership).filter(
+                membership_query = db.query(UserTeamMembership).filter(
                     UserTeamMembership.user_id == agent.user_id,
-                    (
+                )
+
+                if primary_team_id is not None:
+                    membership_query = membership_query.filter(
                         UserTeamMembership.team_id != primary_team_id
-                        if primary_team_id is not None
-                        else True
-                    ),
-                ).delete(synchronize_session=False)
+                    )
+
+                membership_query.delete(synchronize_session=False)
+
                 if primary_team_id is not None:
                     agent.team_id = primary_team_id
                     exists = db.get(
