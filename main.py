@@ -8020,7 +8020,7 @@ def _elapsed_resolution_sla_minutes(
     logs = db.scalars(
         select(AuditLog)
         .where(
-            AuditLog.module == "Tickets",
+            func.lower(AuditLog.module) == "tickets",
             AuditLog.entity_id == str(ticket.ticket_id),
             AuditLog.action == "UPDATE",
             AuditLog.created_at >= start.replace(tzinfo=None),
