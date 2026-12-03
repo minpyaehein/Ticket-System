@@ -32,5 +32,5 @@ python_security:
     - python -m pip install --upgrade pip
     - pip install bandit
   script:
-    - bandit -c pyproject.toml -r . -x tests
+    - bandit -c pyproject.toml -r . -x ".venv,venv,./tests/*"
   allow_failure: false
