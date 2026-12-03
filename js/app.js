@@ -1,7 +1,59 @@
 /* Golden Pride: keeps the supplied HTML/CSS pages and connects them to FastAPI/PostgreSQL. */
 (() => {
   'use strict';
-  const file = (location.pathname.split('/').pop() || 'login.html').toLowerCase();
+  // The browser uses extensionless page URLs, while the existing frontend logic
+  // continues to use the corresponding .html filename as its internal page ID.
+  const currentPathPage = (location.pathname.split('/').pop() || 'login').toLowerCase();
+  const file = currentPathPage.endsWith('.html') ? currentPathPage : `${currentPathPage}.html`;
+
+  // Remove .html from visible frontend links and form actions, including links
+  // created later by the dashboard's JavaScript.
+  const cleanFrontendUrl = value => {
+    if (!value) return value;
+    try {
+      const url = new URL(value, location.href);
+      if (url.origin !== location.origin || !/\.html$/i.test(url.pathname)) return value;
+      return value.replace(/\.html(?=([?#]|$))/i, '');
+    } catch (_) {
+      return value;
+    }
+  };
+  const normalizePageLink = element => {
+    if (!element || !element.getAttribute) return;
+    const attribute = element.tagName === 'FORM' ? 'action' : 'href';
+    const value = element.getAttribute(attribute);
+    if (value) {
+      const cleanValue = cleanFrontendUrl(value);
+      if (cleanValue !== value) element.setAttribute(attribute, cleanValue);
+    }
+  };
+  const normalizePageLinks = root => {
+    if (!root || !root.querySelectorAll) return;
+    if (root.matches && root.matches('a[href], form[action]')) normalizePageLink(root);
+    root.querySelectorAll('a[href], form[action]').forEach(normalizePageLink);
+  };
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', () => normalizePageLinks(document), { once: true });
+  } else {
+    normalizePageLinks(document);
+  }
+  const pageLinkObserver = new MutationObserver(records => {
+    for (const record of records) {
+      if (record.type === 'attributes') {
+        normalizePageLink(record.target);
+      } else {
+        record.addedNodes.forEach(node => {
+          if (node.nodeType === 1) normalizePageLinks(node);
+        });
+      }
+    }
+  });
+  pageLinkObserver.observe(document.documentElement, {
+    attributes: true,
+    attributeFilter: ['href', 'action'],
+    childList: true,
+    subtree: true
+  });
   const params = new URLSearchParams(location.search);
   const idParam = params.get('id');
   const scrollKey = 'gpScroll:' + location.pathname + location.search;
@@ -36,7 +88,7 @@
     let target = '';
     try {
       const url = new URL(link.getAttribute('href'), location.href);
-      if (url.origin === location.origin) target = url.pathname.split('/').pop().toLowerCase();
+      if (url.origin === location.origin) { const targetPage = url.pathname.split('/').pop().toLowerCase(); target = targetPage.endsWith('.html') ? targetPage : `${targetPage}.html`; }
     } catch (_) { }
     const isActive = target === activeNavPage;
     link.classList.toggle('active', isActive);
