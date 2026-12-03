@@ -927,10 +927,10 @@ def _change_summary(changes: dict[str, Any], limit: int = 6) -> str:
     parts = []
     for key, change in list(changes.items())[:limit]:
         parts.append(
-            (
+            
                 f"{key.replace('_', ' ')}: {short(change.get('from'))} → "
                 f"{short(change.get('to'))}"
-            )
+            
         )
     if len(changes) > limit:
         parts.append(f"+{len(changes)-limit} more field(s); open View Changes")
@@ -2222,14 +2222,14 @@ def admin_reset_password(
     temp_password = "".join(secrets.choice(alphabet) for _ in range(16))
     subject = "Golden Pride — temporary password for your account"
     body = (
-        (
+        
             f'Hello {user.fullname}'
             f',\n\nAn administrator reset the password for your Golden Pride '
             f'account.\n\nTemporary password: {temp_password}'
             f'\n\nSign in with this temporary password. You will be required to '
             f'change it before continuing. If you did not request this, contact '
             f'your support administrator.\n\nGolden Pride Support'
-        )
+        
     )
     old_hash, old_flag = user.password_hash, bool(user.must_change_password)
     user.password_hash = hash_password(temp_password)
@@ -2468,7 +2468,7 @@ def put_email_settings(
                 ),
             )
     if data["authentication"] == "No authentication":
-        data["smtp_password"] = str()
+        data["smtp_password"] = _EMPTY_TEXT
         data["smtp_username"] = ""
     elif not data.get("smtp_password"):
         data["smtp_password"] = settings.get("smtp_password", "")
@@ -2930,13 +2930,13 @@ def _send_notification_email(
                 server.send_message(message)
     except socket.gaierror as exc:
         raise RuntimeError(
-            (
+            
                 f"SMTP host '{host}"
                 f"' could not be resolved. Check Email Notifications > SMTP host "
                 f'and internet/DNS connectivity. For Gmail choose the Gmail '
                 f'provider preset (smtp.gmail.com). Do not enter an email address '
                 f'or URL in the host field.'
-            )
+            
         ) from exc
 
 
@@ -3373,7 +3373,7 @@ _EVENT_ROLE_COPY: dict[str, dict[str, str]] = {
 }
 
 _TEMPLATE_VARIABLES_HELP = (
-    (
+    
         'Ticket No: {{ticket_no}}\nSubject: {{ticket_subject}}\nCustomer: '
         '{{customer_name}}\nTicket Portal: {{ticket_url}}\nPriority: '
         '{{priority}}\nStatus: {{status}}\nSupport Team: '
@@ -3382,7 +3382,7 @@ _TEMPLATE_VARIABLES_HELP = (
         '{{contract_no}}\nService: {{service_name}}\nCreated By: '
         '{{created_by_name}}\nCreated At: {{created_timestamp}}\nLatest Update:'
         ' {{event_message}}\nResolution: {{resolution}}\n\nGolden Pride Support'
-    )
+    
 )
 
 
@@ -4222,19 +4222,19 @@ def _smtp_auth(server: smtplib.SMTP, cfg: dict[str, Any]) -> None:
         return
     if authentication != "Username and password":
         raise RuntimeError(
-            (
+            
                 'Unsupported SMTP authentication method. Choose Username and '
                 'password or No authentication.'
-            )
+            
         )
     username = str(cfg.get("smtp_username") or "").strip()
     password = str(cfg.get("smtp_password") or "")
     if not username or not password:
         raise RuntimeError(
-            (
+            
                 'SMTP username and password are required. Enter the SMTP password '
                 'or App Password, then save the settings.'
-            )
+            
         )
     server.login(username, password)
 
@@ -4635,6 +4635,40 @@ def assign_generated_code(db: Session, resource: str, row: Any) -> str | None:
     current = getattr(row, field_name, None)
     if current and not str(current).startswith("AUTO-TMP-"):
         return str(current)
+    if resource == "tickets":
+        month_key = yangon_today().strftime("%Y%m")
+        lock_key = f"golden-pride-code:tickets:{month_key}"
+
+        if engine.dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": lock_key},
+            )
+
+        column = getattr(model, field_name)
+        pattern = re.compile(rf"^{re.escape(prefix)}-{month_key}-(\d+)$")
+        used_numbers = []
+
+        for value in db.scalars(
+            select(column).where(column.like(f"{prefix}-{month_key}-%"))
+        ).all():
+            match = pattern.fullmatch(str(value or ""))
+            if match:
+                used_numbers.append(int(match.group(1)))
+
+        sequence = max(used_numbers, default=0) + 1
+        code = f"{prefix}-{month_key}-{sequence:04d}"
+
+        while (
+            db.scalar(select(getattr(model, pk_name)).where(column == code))
+            is not None
+        ):
+            sequence += 1
+            code = f"{prefix}-{month_key}-{sequence:04d}"
+
+        setattr(row, field_name, code)
+        db.flush()
+        return code
     year = yangon_today().year
     lock_key = f"golden-pride-code:{resource}:{year}"
     if engine.dialect.name == "postgresql":
@@ -6016,8 +6050,6 @@ def create_resource(
         validate_primary_contact(db, data)
     if resource == "tickets":
         validate_ticket_prerequisites(db, data)
-        if actor["role"] == "customer":
-            validate_customer_ticket_support_hours(db, data)
     if resource == "users" and "active" not in data:
         data["active"] = True
     model = RESOURCE_MODELS[resource]
@@ -8057,11 +8089,11 @@ def _sla_milestone_message(
     target = str(target_value or "configured target")
     elapsed = f"{elapsed_minutes:.1f} active minutes"
     return (
-        (
+        
             f'Support Plan: {plan.plan_name} ({plan.plan_type}). Target: {target} ('
             f'{target_minutes:g} active minutes). Elapsed: {elapsed}; '
             f'{percentage:.0f}% of target.'
-        )
+        
     )
 
 
@@ -8507,10 +8539,10 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE customers ADD COLUMN active BOOLEAN NOT '
                             'NULL DEFAULT TRUE'
-                        )
+                        
                     )
                 )
     if "users" in inspector.get_table_names():
@@ -8519,21 +8551,21 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE users ADD COLUMN must_change_password '
                             'BOOLEAN NOT NULL DEFAULT FALSE'
-                        )
+                        
                     )
                 )
         if "request_type_code" not in existing:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE users ADD COLUMN request_type_code '
                             'VARCHAR(50) REFERENCES service_catalog(code_id) ON '
                             'DELETE SET NULL'
-                        )
+                        
                     )
                 )
     if "ticket_replies" in inspector.get_table_names():
@@ -8542,10 +8574,10 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE ticket_replies ADD COLUMN is_internal '
                             'BOOLEAN NOT NULL DEFAULT FALSE'
-                        )
+                        
                     )
                 )
     if "tickets" in inspector.get_table_names():
@@ -8554,19 +8586,19 @@ def migrate_legacy_schema() -> None:
             if "team_id" not in existing:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE tickets ADD COLUMN team_id INTEGER '
                             'REFERENCES teams(team_id) ON DELETE SET NULL'
-                        )
+                        
                     )
                 )
             if "active" not in existing:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE tickets ADD COLUMN active BOOLEAN NOT NULL'
                             ' DEFAULT TRUE'
-                        )
+                        
                     )
                 )
             # Identifiers cannot be bound as SQL parameters. Keep every statement
@@ -8618,10 +8650,10 @@ def migrate_legacy_schema() -> None:
                 with engine.begin() as conn:
                     conn.execute(
                         text(
-                            (
+                            
                                 f'ALTER TABLE {table_name}'
                                 f' ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE'
-                            )
+                            
                         )
                     )
     if "plans" in inspector.get_table_names():
@@ -8630,20 +8662,20 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
+                        
                             'ALTER TABLE plans ADD COLUMN plan_type VARCHAR(100) '
                             "NOT NULL DEFAULT 'Standard'"
-                        )
+                        
                     )
                 )
                 conn.execute(
                     text(
-                        (
+                        
                             'UPDATE plans SET plan_type = CASE LOWER(plan_name) '
                             "WHEN 'standard' THEN 'Standard' WHEN 'premium' THEN "
                             "'Premium' WHEN 'enterprise' THEN 'Enterprise' WHEN "
                             "'vvip' THEN 'VVIP' ELSE 'Standard' END"
-                        )
+                        
                     )
                 )
     # Preserve each Agent's primary team and collapse any older multi-team links to one.

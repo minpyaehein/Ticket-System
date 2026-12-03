@@ -1134,7 +1134,7 @@
       if (h.includes('mapped team')) return esc(row.mapped_team || '—');
       if (h.includes('auto assign')) return badge(row.auto_assign ? 'Enabled' : 'Disabled');
       if (h.includes('assignment method') || h.includes('assigenment method') || h.includes('assignement method')) return esc(row.assignment_method || '—');
-      if (h.includes('action')) return rowActions('services', row.code_id, `add-service.html?id=${encodeURIComponent(row.code_id)}`, null, 'View', row.active);
+      if (h.includes('action')) return rowActions('services', row.code_id, `add-request-type.html?id=${encodeURIComponent(row.code_id)}`, null, 'View', row.active);
     }
     if (resource === 'teams') {
       if (h.includes('team code')) return esc(row.team_code || ('TEAM-' + row.team_id));
