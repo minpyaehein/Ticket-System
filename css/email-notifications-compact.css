@@ -1,0 +1,382 @@
+/*
+ * Golden Pride - Email Notifications compact layout
+ * Page-scoped overrides only. Does not change shared pages or app behaviour.
+ */
+
+.email-page {
+    width: 100%;
+    max-width: none;
+    min-width: 0;
+}
+
+.email-page,
+.email-page * {
+    min-width: 0;
+}
+
+/* Standard laptop / desktop layout */
+@media (min-width: 901px) {
+    .main.email-page {
+        width: 100%;
+        max-width: none;
+        padding: 15px 18px 24px !important;
+    }
+
+    .email-page .topbar {
+        margin-bottom: 12px;
+        gap: 12px;
+    }
+
+    .email-page .topbar h1 {
+        margin: 2px 0;
+        font-size: 22px;
+        line-height: 1.2;
+    }
+
+    .email-page .topbar .eyebrow {
+        font-size: 9px;
+        letter-spacing: 1px;
+    }
+
+    .email-page .top-actions .btn {
+        min-height: 34px;
+        padding: 7px 11px;
+        font-size: 11px;
+    }
+
+    .email-page .metric-grid {
+        gap: 9px;
+        margin: 10px 0 12px;
+    }
+
+    .email-page .metric {
+        padding: 10px 13px;
+        border-radius: 10px;
+    }
+
+    .email-page .metric small {
+        font-size: 10px;
+    }
+
+    .email-page .metric strong {
+        margin-top: 2px;
+        font-size: 21px;
+    }
+
+    .email-page .section-card {
+        margin: 10px 0;
+        border-radius: 11px;
+    }
+
+    .email-page .section-head {
+        gap: 10px;
+        padding: 10px 13px;
+    }
+
+    .email-page .section-head h2 {
+        margin-bottom: 2px;
+        font-size: 14px;
+    }
+
+    .email-page .section-head p {
+        font-size: 10px;
+    }
+
+    .email-page .step {
+        width: 21px;
+        height: 21px;
+        margin-right: 6px;
+        font-size: 10px;
+    }
+
+    .email-page .section-body {
+        padding: 12px 13px;
+    }
+
+    .email-page .field-grid {
+        gap: 9px 10px;
+    }
+
+    .email-page .field label {
+        margin-bottom: 4px;
+        font-size: 10px;
+    }
+
+    .email-page .field input,
+    .email-page .field select,
+    .email-page .field textarea {
+        min-height: 34px;
+        padding: 7px 9px;
+        font-size: 12px;
+    }
+
+    .email-page .field-help {
+        margin-top: 3px;
+        font-size: 10px;
+    }
+
+    .email-page .panel-grid {
+        gap: 10px;
+    }
+
+    .email-page .mini-panel {
+        padding: 11px;
+        border-radius: 9px;
+    }
+
+    .email-page .mini-panel h3 {
+        margin-bottom: 7px;
+        font-size: 12px;
+    }
+
+    .email-page .mini-panel .field-grid {
+        gap: 8px;
+    }
+
+    .email-page .switch-line {
+        gap: 7px;
+        font-size: 11px;
+    }
+
+    .email-page .switch-line input {
+        width: 14px;
+        height: 14px;
+    }
+
+    .email-page .smtp-checks {
+        display: grid;
+        gap: 5px;
+        margin: 2px 0 8px;
+    }
+
+    .email-page .smtp-checks label {
+        display: flex;
+        align-items: flex-start;
+        gap: 6px;
+        color: #566174;
+        font-size: 10px;
+        line-height: 1.35;
+    }
+
+    .email-page .smtp-checks input {
+        flex: 0 0 auto;
+        margin: 2px 0 0;
+        accent-color: #7653d6;
+    }
+
+    .email-page .action-line {
+        gap: 7px;
+        margin-top: 9px;
+    }
+
+    .email-page .btn-yellow,
+    .email-page .btn-light {
+        min-height: 32px;
+        padding: 7px 11px;
+        font-size: 11px;
+    }
+
+    .email-page .notice-strip {
+        margin-bottom: 9px;
+        padding: 8px 10px;
+        font-size: 10px;
+    }
+
+    .email-page .event-grid {
+        gap: 7px;
+    }
+
+    .email-page .event-option {
+        min-height: 48px;
+        gap: 7px;
+        padding: 8px;
+    }
+
+    .email-page .event-option strong {
+        font-size: 11px;
+    }
+
+    .email-page .event-option small {
+        margin-top: 2px;
+        font-size: 9px;
+        line-height: 1.3;
+    }
+
+    .email-page #automation-timing-section .section-body>.field-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr)) !important;
+        gap: 10px !important;
+    }
+
+    .email-page #automation-timing-section .section-body>.field-grid>.field>div {
+        grid-template-columns: minmax(0, 1fr) 88px !important;
+        gap: 6px !important;
+    }
+
+    .email-page .template-layout {
+        gap: 12px;
+    }
+
+    .email-page #template-subject {
+        min-height: 34px;
+    }
+
+    .email-page #template-body {
+        min-height: 155px;
+        max-height: 220px;
+        padding: 8px 10px;
+        font-size: 12px;
+    }
+
+    .email-page .template-vars {
+        gap: 5px;
+    }
+
+    .email-page .var-chip {
+        padding: 4px 7px;
+        font-size: 9px;
+    }
+
+    .email-page .delivery-tools {
+        gap: 6px;
+    }
+
+    .email-page .delivery-tools select {
+        min-height: 32px;
+        padding: 6px 8px;
+        font-size: 11px;
+    }
+
+    .email-page .table-scroll table {
+        min-width: 850px;
+    }
+
+    .email-page th,
+    .email-page td {
+        padding: 8px 8px;
+        font-size: 10px;
+    }
+
+    .email-page th {
+        font-size: 8px;
+    }
+
+    .email-page .table-foot {
+        padding: 9px 13px;
+    }
+}
+
+/* Wide laptop: place all three SMTP panels on one row. */
+@media (min-width: 1200px) {
+    .email-page .smtp-layout {
+        grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr) minmax(0, 1fr);
+        align-items: stretch;
+    }
+
+    .email-page .smtp-layout .mini-panel:nth-child(2) .field-grid {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid .field label {
+        min-height: 25px;
+    }
+
+    .email-page #test-and-rules {
+        grid-template-columns: minmax(210px, .72fr) minmax(0, 1.6fr);
+        gap: 10px;
+    }
+
+    .email-page #test-and-rules .section-card {
+        margin: 10px 0;
+    }
+
+    .email-page #rules-section .event-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
+
+/* Smaller laptop / narrow desktop: avoid squeezing the SMTP fields. */
+@media (min-width: 901px) and (max-width: 1199px) {
+    .email-page .smtp-layout {
+        grid-template-columns: minmax(0, 1.2fr) minmax(0, 1fr);
+    }
+
+    .email-page .smtp-layout .mini-panel:nth-child(3) {
+        grid-column: 1 / -1;
+    }
+
+    .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-checks {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 7px 10px;
+    }
+
+    .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+
+    .email-page #test-and-rules {
+        grid-template-columns: minmax(190px, .75fr) minmax(0, 1.5fr);
+        gap: 10px;
+    }
+}
+
+/* Tablet and mobile remain stacked and readable. */
+@media (max-width: 900px) {
+    .main.email-page {
+        width: 100%;
+        max-width: none;
+        padding: 16px 13px 26px !important;
+    }
+
+    .email-page .section-card {
+        margin: 11px 0;
+    }
+
+    .email-page .section-head {
+        padding: 12px 13px;
+    }
+
+    .email-page .section-body {
+        padding: 13px;
+    }
+
+    .email-page .delivery-tools {
+        width: 100%;
+    }
+
+    .email-page .delivery-tools select {
+        min-width: 120px;
+    }
+}
+
+@media (max-width: 650px) {
+    .email-page .metric-grid {
+        gap: 8px;
+        margin: 10px 0;
+    }
+
+    .email-page .metric {
+        padding: 10px 11px;
+    }
+
+    .email-page .metric strong {
+        font-size: 20px;
+    }
+
+    .email-page .section-head {
+        gap: 8px;
+    }
+
+    .email-page .delivery-tools>* {
+        flex: 1 1 auto;
+    }
+
+    .email-page .table-foot {
+        align-items: flex-start;
+        flex-direction: column;
+    }
+}

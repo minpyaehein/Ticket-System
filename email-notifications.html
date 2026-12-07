@@ -5,9 +5,47 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <script>
-    // Keep this shared page covered until app.js confirms the signed-in role.
+    // Keep Admin-only page content hidden until the authenticated role is confirmed.
+    window.__GP_APP_SCRIPT_LOADED = false;
+    window.__GP_AUTH_CHECK_DONE = false;
     if ((location.pathname.split('/').pop() || '').toLowerCase() === 'email-notifications.html') {
       document.documentElement.classList.add('gp-email-role-pending');
+      // This watchdog still works if app.js is missing, cached, or fails to execute.
+      window.setTimeout(function () {
+        if (window.__GP_AUTH_CHECK_DONE || document.getElementById('gp-email-emergency-error')) return;
+        var panel = document.createElement('section');
+        panel.id = 'gp-email-emergency-error';
+        panel.setAttribute('role', 'alert');
+        panel.style.cssText = 'position:fixed;inset:0;z-index:100001;display:grid;place-items:center;padding:24px;box-sizing:border-box;background:#f5f7fb;color:#202938;font:15px/1.55 Arial,sans-serif;';
+        var card = document.createElement('div');
+        card.style.cssText = 'width:min(100%,560px);padding:28px;border:1px solid #dce2eb;border-radius:16px;background:#fff;box-shadow:0 18px 55px rgba(30,45,70,.12);';
+        var title = document.createElement('h1');
+        title.style.cssText = 'margin:0 0 10px;font-size:21px;';
+        title.textContent = window.__GP_APP_SCRIPT_LOADED ? 'Account verification did not finish' : 'The application JavaScript did not load';
+        var detail = document.createElement('p');
+        detail.style.cssText = 'margin:9px 0;color:#4b5565;overflow-wrap:anywhere;';
+        detail.textContent = window.__GP_APP_SCRIPT_LOADED
+          ? 'The account-check request did not complete. Check the browser Console and the Uvicorn terminal for the actual error.'
+          : 'The browser did not execute js/app.js. Confirm that the file exists at golden_pride_ticket_system/js/app.js, then hard-refresh this page.';
+        var help = document.createElement('p');
+        help.style.cssText = 'margin:9px 0;color:#4b5565;';
+        help.textContent = 'Open the project through FastAPI at http://127.0.0.1:8000/email-notifications.html, not by double-clicking the HTML file. Sign in and browse using the same host name (localhost or 127.0.0.1) throughout.';
+        var actions = document.createElement('div');
+        actions.style.cssText = 'display:flex;gap:10px;flex-wrap:wrap;margin-top:20px;';
+        var retry = document.createElement('button');
+        retry.type = 'button';
+        retry.textContent = 'Refresh page';
+        retry.style.cssText = 'min-height:42px;padding:0 16px;border:1px solid #243047;border-radius:9px;background:#243047;color:#fff;font:600 14px Arial,sans-serif;cursor:pointer;';
+        retry.addEventListener('click', function () { location.reload(); });
+        var login = document.createElement('a');
+        login.href = 'login.html';
+        login.textContent = 'Go to sign in';
+        login.style.cssText = 'display:inline-flex;align-items:center;min-height:40px;padding:0 16px;border:1px solid #cbd3df;border-radius:9px;color:#243047;text-decoration:none;font:600 14px Arial,sans-serif;';
+        actions.append(retry, login);
+        card.append(title, detail, help, actions);
+        panel.appendChild(card);
+        document.body.appendChild(panel);
+      }, 22000);
     }
   </script>
   <title>Email Notification Service | Golden Pride</title>
@@ -390,6 +428,390 @@
       }
     }
   </style>
+
+  <!-- Email Notifications page-only layout and control sizing fixes. -->
+  <style id="gp-email-ui-polish">
+    /* Keep labels readable; reset the shared form-label uppercase styling. */
+    .email-page .field label {
+      display: block;
+      margin: 0 0 5px;
+      color: #46536a;
+      font-size: 12px !important;
+      font-weight: 650 !important;
+      line-height: 1.35;
+      letter-spacing: 0 !important;
+      text-transform: none !important;
+    }
+
+    .email-page .field input,
+    .email-page .field select,
+    .email-page .field textarea {
+      min-height: 38px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    .email-page .field textarea {
+      min-height: 145px;
+    }
+
+    /* Standard medium-sized buttons across this page. */
+    .email-page .btn,
+    .email-page .btn-yellow,
+    .email-page .btn-light {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 36px;
+      padding: 8px 13px !important;
+      border-radius: 8px;
+      font-size: 12px !important;
+      font-weight: 650 !important;
+      line-height: 1.2;
+      white-space: nowrap;
+    }
+
+    .email-page .action-line {
+      align-items: center;
+      gap: 8px;
+      margin-top: 12px;
+    }
+
+    .email-page .var-chip {
+      min-height: 30px;
+      padding: 6px 9px;
+      border-radius: 7px;
+      font-size: 10.5px;
+      line-height: 1.2;
+    }
+
+    .email-page .gp-ticket-page-btn {
+      min-width: 34px;
+      min-height: 34px;
+      padding: 7px 10px;
+      font-size: 11px;
+    }
+
+    /* Prevent flexbox from compressing some event checkboxes to tiny squares. */
+    .email-page .event-option {
+      align-items: flex-start;
+      gap: 10px;
+      min-height: 62px;
+      padding: 10px 11px;
+    }
+
+    .email-page .event-option>input[type="checkbox"] {
+      display: block;
+      flex: 0 0 16px;
+      width: 16px;
+      min-width: 16px;
+      max-width: 16px;
+      height: 16px;
+      margin: 2px 0 0;
+      accent-color: #7653d6;
+      cursor: pointer;
+    }
+
+    .email-page .event-option>span {
+      display: block;
+      flex: 1 1 auto;
+      min-width: 0;
+    }
+
+    .email-page .event-option strong {
+      font-size: 12px;
+      line-height: 1.35;
+    }
+
+    .email-page .event-option small {
+      margin-top: 3px;
+      font-size: 10.5px;
+      line-height: 1.4;
+    }
+
+    /* Consistent, non-shrinking TLS/security checkboxes and labels. */
+    .email-page .smtp-checks {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 7px;
+      margin: 4px 0 12px;
+    }
+
+    .email-page .smtp-checks label {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      color: #566174;
+      font-size: 12px;
+      line-height: 1.4;
+      letter-spacing: 0;
+      text-transform: none;
+    }
+
+    .email-page .smtp-checks input[type="checkbox"],
+    .email-page .switch-line input[type="checkbox"] {
+      flex: 0 0 16px;
+      width: 16px;
+      min-width: 16px;
+      height: 16px;
+      margin: 2px 0 0;
+      accent-color: #7653d6;
+      cursor: pointer;
+    }
+
+    .email-page .mini-panel h3 {
+      font-size: 13px;
+      line-height: 1.35;
+    }
+
+    .email-page .field-help {
+      font-size: 11px;
+      line-height: 1.4;
+    }
+
+    /* On laptops, give the retry panel the full row so its fields have room. */
+    @media (min-width: 1001px) {
+      .email-page .smtp-layout {
+        grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+        align-items: stretch;
+      }
+
+      .email-page .smtp-layout .mini-panel:nth-child(3) {
+        grid-column: 1 / -1;
+      }
+
+      .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-checks {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        column-gap: 14px;
+      }
+
+      .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px 14px;
+      }
+
+      .email-page #test-and-rules {
+        grid-template-columns: minmax(190px, .72fr) minmax(0, 1.8fr);
+        gap: 12px;
+      }
+    }
+
+    @media (min-width: 1200px) {
+      .email-page #rules-section .event-grid {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 9px;
+      }
+    }
+
+    /* Medium/narrow screens: keep the retry fields from becoming too narrow. */
+    @media (min-width: 651px) and (max-width: 1000px) {
+      .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid .field:last-child {
+        grid-column: 1 / -1;
+      }
+
+      .email-page .event-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+
+    @media (max-width: 650px) {
+
+      .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid,
+      .email-page .event-grid {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .email-page .smtp-layout .mini-panel:nth-child(3) .smtp-retry-grid .field:last-child {
+        grid-column: auto;
+      }
+
+      .email-page .btn,
+      .email-page .btn-yellow,
+      .email-page .btn-light {
+        min-height: 36px;
+      }
+    }
+  </style>
+
+
+  <!-- Responsive width and overflow correction for laptop-sized workspaces. -->
+  <style id="gp-email-layout-width-fix">
+    /* Keep this page aligned with the normal workspace content width. */
+    .main.email-page {
+      box-sizing: border-box;
+      width: 100%;
+      max-width: 1240px;
+      min-width: 0;
+      margin: 0 auto;
+      overflow-x: clip;
+    }
+
+    .email-page>*,
+    .email-page .section-card,
+    .email-page .section-head,
+    .email-page .section-body,
+    .email-page .panel-grid,
+    .email-page .mini-panel,
+    .email-page .field-grid,
+    .email-page .field,
+    .email-page .template-layout,
+    .email-page .event-grid,
+    .email-page .event-option {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .email-page .field input,
+    .email-page .field select,
+    .email-page .field textarea,
+    .email-page .delivery-tools select {
+      box-sizing: border-box;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+    }
+
+    /* Avoid three cramped event columns inside the narrower rules panel. */
+    .email-page #test-and-rules {
+      grid-template-columns: minmax(220px, .65fr) minmax(0, 1.35fr);
+      align-items: start;
+    }
+
+    .email-page #rules-section .event-grid,
+    .email-page .event-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    /* The template editor gets the space; variables stay in a compact side panel. */
+    .email-page .template-layout {
+      grid-template-columns: minmax(0, 1fr) minmax(220px, 270px);
+      align-items: start;
+    }
+
+    .email-page .template-layout>*,
+    .email-page .template-vars,
+    .email-page .delivery-tools {
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .email-page .template-vars .var-chip {
+      max-width: 100%;
+      overflow-wrap: anywhere;
+      white-space: normal;
+    }
+
+    .email-page .event-option strong,
+    .email-page .event-option small,
+    .email-page .field-help,
+    .email-page td,
+    .email-page th {
+      overflow-wrap: anywhere;
+      word-break: normal;
+    }
+
+    /* Only the delivery table may scroll horizontally, never the whole page. */
+    .email-page .table-scroll {
+      display: block;
+      width: 100%;
+      max-width: 100%;
+      min-width: 0;
+      overflow-x: auto;
+      overflow-y: hidden;
+      overscroll-behavior-x: contain;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    .email-page .table-scroll table {
+      width: 100%;
+      min-width: 900px;
+      table-layout: auto;
+    }
+
+    .email-page .table-foot {
+      display: flex;
+      flex-wrap: wrap;
+      min-width: 0;
+      max-width: 100%;
+      align-items: center;
+    }
+
+    .email-page #delivery-count {
+      flex: 1 1 190px;
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+
+    .email-page #delivery-page-buttons {
+      flex: 0 1 auto;
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    .email-page .section-head {
+      flex-wrap: wrap;
+    }
+
+    .email-page .delivery-tools {
+      display: flex;
+      flex-wrap: wrap;
+    }
+
+    @media (max-width: 1100px) {
+      .main.email-page {
+        max-width: 100%;
+      }
+    }
+
+    @media (max-width: 1000px) {
+
+      .email-page #test-and-rules,
+      .email-page .template-layout {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .email-page #test-and-rules {
+        gap: 12px;
+      }
+
+      .email-page #automation-timing-section .field-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr)) !important;
+      }
+    }
+
+    @media (max-width: 760px) {
+
+      .email-page .event-grid,
+      .email-page #rules-section .event-grid,
+      .email-page #automation-timing-section .field-grid {
+        grid-template-columns: minmax(0, 1fr) !important;
+      }
+
+      .email-page .section-head {
+        align-items: flex-start;
+      }
+
+      .email-page .delivery-tools {
+        width: 100%;
+      }
+
+      .email-page .delivery-tools select {
+        flex: 1 1 150px;
+        width: auto;
+      }
+
+      .email-page .table-foot {
+        align-items: flex-start;
+      }
+    }
+  </style>
+
 </head>
 
 <body>
@@ -670,7 +1092,7 @@
 
     </main>
   </div>
-  <script src="js/app.js" defer></script>
+  <script src="js/app.js?v=20261119-auth-loader-fix-3" defer></script>
 </body>
 
 </html>

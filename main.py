@@ -1,4 +1,3 @@
-
 from __future__ import annotations
 
 import asyncio
@@ -24,7 +23,7 @@ from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 from sqlalchemy import (
@@ -48,6 +47,8 @@ from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
 from starlette.middleware.sessions import SessionMiddleware
 
+DataType = date
+_EMPTY_TEXT = ""
 BASE_DIR = Path(__file__).resolve().parent
 # Load the project-local .env even when Uvicorn is launched from another folder.
 load_dotenv(BASE_DIR / ".env")
@@ -184,8 +185,8 @@ class Project(Base):
     project_manager: Mapped[str | None] = mapped_column(String(160))
     status: Mapped[str] = mapped_column(String(50), default="Planning", nullable=False)
     date: Mapped[date | None] = mapped_column(Date)
-    start_date: Mapped[date | None] = mapped_column(Date)
-    end_date: Mapped[date | None] = mapped_column(Date)
+    start_date: Mapped[DataType | None] = mapped_column(Date)
+    end_date: Mapped[DataType | None] = mapped_column(Date)
     description: Mapped[str | None] = mapped_column(Text)
     active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
@@ -392,7 +393,7 @@ class Ticket(Base):
     priority: Mapped[str] = mapped_column(String(30), default="Medium", nullable=False)
     assigned: Mapped[str | None] = mapped_column(String(160))
     date: Mapped[date] = mapped_column(Date, default=date.today, nullable=False)
-    due_date: Mapped[date | None] = mapped_column(Date)
+    due_date: Mapped[DataType | None] = mapped_column(Date)
     attachment_reference: Mapped[str | None] = mapped_column(String(500))
     created_by_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.user_id", ondelete="SET NULL")
@@ -597,13 +598,13 @@ async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResp
     )
     if request.url.path.startswith("/api/"):
         detail = (
-            'An unexpected server error occurred while saving this record. Check '
-            'the Uvicorn terminal for the full error details.'
+            "An unexpected server error occurred while saving this record. Check "
+            "the Uvicorn terminal for the full error details."
         )
     else:
         detail = (
-            'An unexpected server error occurred. Check the Uvicorn terminal for '
-            'the full error details.'
+            "An unexpected server error occurred. Check the Uvicorn terminal for "
+            "the full error details."
         )
     return JSONResponse(status_code=500, content={"detail": detail})
 
@@ -611,8 +612,8 @@ async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResp
 @app.middleware("http")
 async def prevent_stale_page_and_api_cache(request: Request, call_next):
     (
-        'A refresh must read the committed database state, not a cached '
-        'page/API response.'
+        "A refresh must read the committed database state, not a cached "
+        "page/API response."
     )
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
@@ -627,8 +628,8 @@ def hash_password(password: str) -> str:
     iterations = 260_000
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iterations)
     return (
-        f'pbkdf2_sha256${iterations}${base64.b64encode(salt).decode()}$'
-        f'{base64.b64encode(digest).decode()}'
+        f"pbkdf2_sha256${iterations}${base64.b64encode(salt).decode()}$"
+        f"{base64.b64encode(digest).decode()}"
     )
 
 
@@ -736,7 +737,7 @@ def _load_login_throttle_state(
 ) -> tuple[str, dict[str, Any], int]:
     (
         "Lock and load a client's recent failures; return a Retry-After value "
-        'when blocked.'
+        "when blocked."
     )
     key = _login_throttle_storage_key(request)
     if engine.dialect.name == "postgresql":
@@ -860,10 +861,8 @@ def log_action(
                     title=f"{module}: {action.replace('_', ' ').title()}{label}"[:220],
                     message=(
                         f"{actor_name} ({(actor or {}).get('role') or 'system'}) — "
-                        f'{details}'
-                    )[
-                        :1000
-                    ],
+                        f"{details}"
+                    )[:1000],
                     ticket_id=None,
                     ticket_code=None,
                     actor_name=actor_name,
@@ -927,10 +926,8 @@ def _change_summary(changes: dict[str, Any], limit: int = 6) -> str:
     parts = []
     for key, change in list(changes.items())[:limit]:
         parts.append(
-            (
-                f"{key.replace('_', ' ')}: {short(change.get('from'))} → "
-                f"{short(change.get('to'))}"
-            )
+            f"{key.replace('_', ' ')}: {short(change.get('from'))} → "
+            f"{short(change.get('to'))}"
         )
     if len(changes) > limit:
         parts.append(f"+{len(changes)-limit} more field(s); open View Changes")
@@ -1084,8 +1081,8 @@ def _parse_user_team_ids(
         raise HTTPException(
             status_code=422,
             detail=(
-                'One or more selected Support Teams no longer exist. Refresh and '
-                'select again.'
+                "One or more selected Support Teams no longer exist. Refresh and "
+                "select again."
             ),
         )
     return ids
@@ -1124,7 +1121,7 @@ def _prepare_user_custom_selections(
                 team_name=custom_team_name,
                 member="",
                 description=(
-                    'Created from User Management custom Support Team selection.'
+                    "Created from User Management custom Support Team selection."
                 ),
             )
             db.add(team)
@@ -1161,7 +1158,7 @@ def _prepare_user_custom_selections(
                 customer_visible=False,
                 auto_assign=False,
                 description=(
-                    'Created from User Management custom Request Type selection.'
+                    "Created from User Management custom Request Type selection."
                 ),
             )
             db.add(service)
@@ -1249,15 +1246,17 @@ def _team_agents(db: Session, team_id: int | None) -> list[User]:
     linked_ids = select(UserTeamMembership.user_id).where(
         UserTeamMembership.team_id == team_id
     )
-    return db.scalars(
-        select(User)
-        .where(
-            User.role == "agent",
-            User.active.is_(True),
-            or_(User.team_id == team_id, User.user_id.in_(linked_ids)),
-        )
-        .order_by(User.user_id)
-    ).all()
+    return list(
+        db.scalars(
+            select(User)
+            .where(
+                User.role == "agent",
+                User.active.is_(True),
+                or_(User.team_id == team_id, User.user_id.in_(linked_ids)),
+            )
+            .order_by(User.user_id)
+        ).all()
+    )
 
 
 def _ticket_access_agents(db: Session, ticket: Ticket) -> list[User]:
@@ -1389,11 +1388,12 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             )
         ).all()
         service_codes = [link.code_id for link in links]
-        service_names = [
-            db.get(ServiceCatalog, code).name
-            for code in service_codes
-            if db.get(ServiceCatalog, code)
-        ]
+        service_names = []
+        for code in service_codes:
+            service = db.get(ServiceCatalog, code)
+            if service is not None:
+                service_names.append(service.name)
+
         item.update(
             customer_name=customer.customer_name if customer else "—",
             project_name=project.project_name if project else "—",
@@ -1431,17 +1431,18 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
         service = (
             db.get(ServiceCatalog, item.get("code_id")) if item.get("code_id") else None
         )
-        links = db.scalars(
+        team_links = db.scalars(
             select(TeamServiceLink).where(TeamServiceLink.team_id == item["team_id"])
         ).all()
-        all_codes = [link.code_id for link in links]
+        all_codes = [link.code_id for link in team_links]
         if item.get("code_id") and item["code_id"] not in all_codes:
             all_codes.insert(0, item["code_id"])
-        names = [
-            db.get(ServiceCatalog, code).name
-            for code in all_codes
-            if db.get(ServiceCatalog, code)
-        ]
+        names = []
+        for code in all_codes:
+            service = db.get(ServiceCatalog, code)
+            if service is not None:
+                names.append(service.name)
+
         item["service_name"] = service.name if service else "—"
         item["service_names"] = (
             ", ".join(names) if names else (service.name if service else "—")
@@ -1467,7 +1468,7 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
 
 @app.get("/")
 def home() -> RedirectResponse:
-    return RedirectResponse(url="/login.html")
+    return RedirectResponse(url="login")
 
 
 @app.get("/api/health")
@@ -1485,8 +1486,8 @@ def login(
         raise HTTPException(
             status_code=429,
             detail=(
-                f'Too many failed login attempts. Please try again in {retry_after}'
-                f' seconds.'
+                f"Too many failed login attempts. Please try again in {retry_after}"
+                f" seconds."
             ),
             headers={"Retry-After": str(retry_after)},
         )
@@ -1540,9 +1541,9 @@ def login(
         **_user_team_context(db, user),
         "must_change_password": bool(user.must_change_password),
         "home": {
-            "admin": "admin-dashboard.html",
-            "agent": "agent-dashboard.html",
-            "customer": "user-dashboard.html",
+            "admin": "admin-dashboard",
+            "agent": "agent-dashboard",
+            "customer": "user-dashboard",
         }[user.role],
     }
 
@@ -1632,8 +1633,8 @@ def lookups(
             )
             .order_by(ServiceCatalog.request_order)
         ).all()
-        users = []
-        teams = []
+        users: list[User] = []
+        teams: list[Team] = []
     else:
         projects = db.scalars(
             select(Project)
@@ -1653,10 +1654,12 @@ def lookups(
             .where(ServiceCatalog.active.is_(True))
             .order_by(ServiceCatalog.request_order)
         ).all()
-        users = db.scalars(
-            select(User).where(User.active.is_(True)).order_by(User.fullname)
-        ).all()
-        teams = (
+        users = list(
+            db.scalars(
+                select(User).where(User.active.is_(True)).order_by(User.fullname)
+            ).all()
+        )
+        teams = list(
             db.scalars(
                 select(Team).where(Team.active.is_(True)).order_by(Team.team_name)
             ).all()
@@ -1735,7 +1738,7 @@ def dashboard_stats(
             if t.assigned and t.assigned.casefold() == str(actor["fullname"]).casefold()
         )
 
-    def active_record_count(model: type[Base], primary_key: str) -> int:
+    def active_record_count(model: type[Any], primary_key: str) -> int:
         """Count active records for dashboard KPIs, excluding deactivated rows."""
         pk_column = getattr(model, primary_key)
         return int(
@@ -2184,10 +2187,8 @@ def change_password(
         except OSError:
             logger.exception("Could not remove the one-time Admin credentials file")
     return {
-        (
-            'message'
-        ): (
-            'Password changed successfully. You can now continue to your dashboard.'
+        ("message"): (
+            "Password changed successfully. You can now continue to your dashboard."
         )
     }
 
@@ -2214,22 +2215,20 @@ def admin_reset_password(
         raise HTTPException(
             status_code=400,
             detail=(
-                'Configure and save SMTP settings before resetting an Agent or '
-                'Customer password.'
+                "Configure and save SMTP settings before resetting an Agent or "
+                "Customer password."
             ),
         )
     alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%"
     temp_password = "".join(secrets.choice(alphabet) for _ in range(16))
     subject = "Golden Pride — temporary password for your account"
     body = (
-        (
-            f'Hello {user.fullname}'
-            f',\n\nAn administrator reset the password for your Golden Pride '
-            f'account.\n\nTemporary password: {temp_password}'
-            f'\n\nSign in with this temporary password. You will be required to '
-            f'change it before continuing. If you did not request this, contact '
-            f'your support administrator.\n\nGolden Pride Support'
-        )
+        f"Hello {user.fullname}"
+        f",\n\nAn administrator reset the password for your Golden Pride "
+        f"account.\n\nTemporary password: {temp_password}"
+        f"\n\nSign in with this temporary password. You will be required to "
+        f"change it before continuing. If you did not request this, contact "
+        f"your support administrator.\n\nGolden Pride Support"
     )
     old_hash, old_flag = user.password_hash, bool(user.must_change_password)
     user.password_hash = hash_password(temp_password)
@@ -2250,8 +2249,8 @@ def admin_reset_password(
                 "PASSWORD_RESET_EMAIL_FAILED",
                 "User Management",
                 (
-                    f'Temporary password email failed for customer {user.email}: '
-                    f'{str(exc)[:250]}'
+                    f"Temporary password email failed for customer {user.email}: "
+                    f"{str(exc)[:250]}"
                 ),
                 request=request,
                 entity_id=user.user_id,
@@ -2261,8 +2260,8 @@ def admin_reset_password(
         raise HTTPException(
             status_code=400,
             detail=(
-                f'Temporary password was not issued because email delivery failed: '
-                f'{str(exc)[:250]}'
+                f"Temporary password was not issued because email delivery failed: "
+                f"{str(exc)[:250]}"
             ),
         ) from exc
     log_action(
@@ -2271,8 +2270,8 @@ def admin_reset_password(
         "PASSWORD_RESET",
         "User Management",
         (
-            f'Admin issued a temporary password and emailed customer {user.email}'
-            f'; password change required at next sign in'
+            f"Admin issued a temporary password and emailed customer {user.email}"
+            f"; password change required at next sign in"
         ),
         request=request,
         entity_id=user.user_id,
@@ -2281,11 +2280,9 @@ def admin_reset_password(
     )
     db.commit()
     return {
-        (
-            'message'
-        ): (
-            f'Temporary password sent to {user.email}'
-            f'. The user must change it at next sign in.'
+        ("message"): (
+            f"Temporary password sent to {user.email}"
+            f". The user must change it at next sign in."
         )
     }
 
@@ -2360,8 +2357,8 @@ def put_email_settings(
         raise HTTPException(
             status_code=422,
             detail=(
-                'This SMTP authentication method is not supported. Choose Username '
-                'and password or No authentication.'
+                "This SMTP authentication method is not supported. Choose Username "
+                "and password or No authentication."
             ),
         )
     if data["smtp_host"].strip() and not 1 <= data["smtp_port"] <= 65535:
@@ -2424,7 +2421,7 @@ def put_email_settings(
                 status_code=422,
                 detail=(
                     f"{key.replace('_', ' ').title()} must be between {minimum}"
-                    f' and {maximum} minutes.'
+                    f" and {maximum} minutes."
                 ),
             )
         data[key] = value
@@ -2452,8 +2449,8 @@ def put_email_settings(
         raise HTTPException(
             status_code=422,
             detail=(
-                'Configure SMTP host and From email before enabling the email '
-                'service.'
+                "Configure SMTP host and From email before enabling the email "
+                "service."
             ),
         )
     if data["enabled"] and data["authentication"] == "Username and password":
@@ -2463,12 +2460,12 @@ def put_email_settings(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'Enter SMTP username and password / App Password before '
-                    'enabling the email service.'
+                    "Enter SMTP username and password / App Password before "
+                    "enabling the email service."
                 ),
             )
     if data["authentication"] == "No authentication":
-        data["smtp_password"] = str()
+        data["smtp_password"] = _EMPTY_TEXT
         data["smtp_username"] = ""
     elif not data.get("smtp_password"):
         data["smtp_password"] = settings.get("smtp_password", "")
@@ -2495,7 +2492,7 @@ def put_email_settings(
         "UPDATE",
         "Email settings",
         (
-            f'Updated SMTP settings for host '
+            f"Updated SMTP settings for host "
             f"{data.get('smtp_host', '') or '(not configured)'}"
         ),
         request=request,
@@ -2507,9 +2504,9 @@ def put_email_settings(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=(
-            'Could not save mail settings.'
-        )) from exc
+        raise HTTPException(
+            status_code=400, detail=("Could not save mail settings.")
+        ) from exc
     return {
         "message": "Email settings saved.",
         "smtp_password_set": bool(data.get("smtp_password")),
@@ -2703,8 +2700,8 @@ async def _attempt_queued_delivery_async(
 
 async def email_retry_loop() -> None:
     (
-        'Retry failed SMTP deliveries after the configured delay while the API '
-        'is running.'
+        "Retry failed SMTP deliveries after the configured delay while the API "
+        "is running."
     )
     while True:
         db = SessionLocal()
@@ -2843,8 +2840,8 @@ def test_email(
         recipient_email=recipient,
         subject="Golden Pride - test notification",
         body=(
-            'This is a test email from your Golden Pride Ticket Service System. The'
-            ' email connection is working.'
+            "This is a test email from your Golden Pride Ticket Service System. The"
+            " email connection is working."
         ),
         status="queued",
         attempts=0,
@@ -2930,13 +2927,11 @@ def _send_notification_email(
                 server.send_message(message)
     except socket.gaierror as exc:
         raise RuntimeError(
-            (
-                f"SMTP host '{host}"
-                f"' could not be resolved. Check Email Notifications > SMTP host "
-                f'and internet/DNS connectivity. For Gmail choose the Gmail '
-                f'provider preset (smtp.gmail.com). Do not enter an email address '
-                f'or URL in the host field.'
-            )
+            f"SMTP host '{host}"
+            f"' could not be resolved. Check Email Notifications > SMTP host "
+            f"and internet/DNS connectivity. For Gmail choose the Gmail "
+            f"provider preset (smtp.gmail.com). Do not enter an email address "
+            f"or URL in the host field."
         ) from exc
 
 
@@ -3066,323 +3061,239 @@ EMAIL_TEMPLATE_AUDIENCES: dict[str, tuple[str, ...]] = {
 
 _EVENT_ROLE_COPY: dict[str, dict[str, str]] = {
     "ticket_created_support": {
-        (
-            'admin'
-        ): (
-            'A new customer ticket has entered the support queue. Review the ticket'
-            ' details and confirm that the correct team and engineer are assigned.'
+        ("admin"): (
+            "A new customer ticket has entered the support queue. Review the ticket"
+            " details and confirm that the correct team and engineer are assigned."
         ),
-        (
-            'agent'
-        ): (
-            'A new ticket has been submitted to your support team. Review the '
+        ("agent"): (
+            "A new ticket has been submitted to your support team. Review the "
             "request and follow your team's assignment process."
         ),
     },
     "ticket_created_customer": {
-        (
-            'customer'
-        ): (
-            'We have received your support request. Keep this email for your '
-            'records. Our support team will review the ticket and contact you '
-            'through the ticket thread.'
+        ("customer"): (
+            "We have received your support request. Keep this email for your "
+            "records. Our support team will review the ticket and contact you "
+            "through the ticket thread."
         ),
     },
     "ticket_assigned": {
-        (
-            'admin'
-        ): (
-            'A ticket assignment has changed. This is an internal dispatch update '
-            'for administrators.'
+        ("admin"): (
+            "A ticket assignment has changed. This is an internal dispatch update "
+            "for administrators."
         ),
-        (
-            'agent'
-        ): (
-            'This ticket is assigned to you. You can send a public reply to the '
-            'customer and add a staff-only internal note for Admin and yourself.'
+        ("agent"): (
+            "This ticket is assigned to you. You can send a public reply to the "
+            "customer and add a staff-only internal note for Admin and yourself."
         ),
     },
     "customer_reply": {
-        (
-            'admin'
-        ): (
-            'A customer has replied to a ticket. Review the conversation if '
-            'escalation or coordination is required.'
+        ("admin"): (
+            "A customer has replied to a ticket. Review the conversation if "
+            "escalation or coordination is required."
         ),
-        (
-            'agent'
-        ): (
-            'The customer has replied to a ticket assigned to you. Review the '
-            'message and continue the conversation with a public reply or an '
-            'internal note for Admin.'
+        ("agent"): (
+            "The customer has replied to a ticket assigned to you. Review the "
+            "message and continue the conversation with a public reply or an "
+            "internal note for Admin."
         ),
     },
     "engineer_public_reply": {
-        (
-            'customer'
-        ): (
-            'The support team has posted a public reply to your ticket. Sign in to '
-            'Golden Pride to read the full conversation and provide any requested '
-            'information.'
+        ("customer"): (
+            "The support team has posted a public reply to your ticket. Sign in to "
+            "Golden Pride to read the full conversation and provide any requested "
+            "information."
         ),
     },
     "internal_note": {
-        (
-            'admin'
-        ): (
-            'A staff-only internal note was added. This message is restricted to '
-            'authorized support staff and must not be forwarded to the customer.'
+        ("admin"): (
+            "A staff-only internal note was added. This message is restricted to "
+            "authorized support staff and must not be forwarded to the customer."
         ),
-        (
-            'agent'
-        ): (
-            'A staff-only internal note was added to this ticket. Read it as '
-            'internal support context. Do not copy internal-note content into '
-            'customer-facing replies.'
+        ("agent"): (
+            "A staff-only internal note was added to this ticket. Read it as "
+            "internal support context. Do not copy internal-note content into "
+            "customer-facing replies."
         ),
     },
     "pending_customer": {
-        (
-            'customer'
-        ): (
-            'Your ticket is waiting for information or confirmation from you. '
-            'Please review the request below and reply through the customer portal '
-            'so the support team can continue.'
+        ("customer"): (
+            "Your ticket is waiting for information or confirmation from you. "
+            "Please review the request below and reply through the customer portal "
+            "so the support team can continue."
         ),
     },
     "resolved": {
-        (
-            'customer'
-        ): (
-            'Your ticket has been marked as resolved. Please review the resolution '
-            'details and use the customer portal link below to accept the '
-            'resolution or reopen the ticket if the issue is not fixed. Ticket '
-            'details: {{ticket_url}}'
+        ("customer"): (
+            "Your ticket has been marked as resolved. Please review the resolution "
+            "details and use the customer portal link below to accept the "
+            "resolution or reopen the ticket if the issue is not fixed. Ticket "
+            "details: {{ticket_url}}"
         ),
     },
     "customer_accepted_resolution": {
-        (
-            'admin'
-        ): (
-            'The customer accepted the proposed resolution. This is an internal '
-            'record of the resolution acceptance.'
+        ("admin"): (
+            "The customer accepted the proposed resolution. This is an internal "
+            "record of the resolution acceptance."
         ),
-        (
-            'agent'
-        ): (
+        ("agent"): (
             "The customer accepted your ticket's proposed resolution. Review the "
-            'ticket and complete any remaining internal follow-up.'
+            "ticket and complete any remaining internal follow-up."
         ),
-        (
-            'customer'
-        ): (
-            'Thank you for confirming. Your ticket is now closed. If the issue '
-            'returns, please contact support and reference this ticket. Ticket '
-            'details: {{ticket_url}}'
+        ("customer"): (
+            "Thank you for confirming. Your ticket is now closed. If the issue "
+            "returns, please contact support and reference this ticket. Ticket "
+            "details: {{ticket_url}}"
         ),
     },
     "ticket_reopened": {
-        (
-            'admin'
-        ): (
-            'A previously resolved or closed ticket has been reopened and requires '
-            'staff attention.'
+        ("admin"): (
+            "A previously resolved or closed ticket has been reopened and requires "
+            "staff attention."
         ),
-        (
-            'agent'
-        ): (
-            'This ticket has been reopened and returned to the support workload. '
-            'Review the latest conversation and coordinate any required action with'
-            ' the Admin.'
+        ("agent"): (
+            "This ticket has been reopened and returned to the support workload. "
+            "Review the latest conversation and coordinate any required action with"
+            " the Admin."
         ),
     },
     "ticket_closed": {
-        (
-            'admin'
-        ): (
-            'A ticket has been closed. This is a global status event for the '
-            'administrator activity record.'
+        ("admin"): (
+            "A ticket has been closed. This is a global status event for the "
+            "administrator activity record."
         ),
-        (
-            'customer'
-        ): (
-            'Your ticket has been closed. You can contact the support team and '
-            'reference this ticket if you need further assistance.'
+        ("customer"): (
+            "Your ticket has been closed. You can contact the support team and "
+            "reference this ticket if you need further assistance."
         ),
     },
     "status_changed": {
-        (
-            'admin'
-        ): (
-            'A ticket status changed. Review the status and ticket history if '
-            'administrative action is needed.'
+        ("admin"): (
+            "A ticket status changed. Review the status and ticket history if "
+            "administrative action is needed."
         ),
-        (
-            'customer'
-        ): (
-            'The status of your support ticket has changed. Review the latest '
-            'status below and sign in to see the ticket history.'
+        ("customer"): (
+            "The status of your support ticket has changed. Review the latest "
+            "status below and sign in to see the ticket history."
         ),
     },
     "ticket_updated_customer": {
-        (
-            'admin'
-        ): (
-            'Ticket details were updated. This is an administrative record of the '
-            'customer-facing change.'
+        ("admin"): (
+            "Ticket details were updated. This is an administrative record of the "
+            "customer-facing change."
         ),
-        (
-            'customer'
-        ): (
-            'The support team updated details on your ticket. Review the '
-            'information below and contact support if anything looks incorrect.'
+        ("customer"): (
+            "The support team updated details on your ticket. Review the "
+            "information below and contact support if anything looks incorrect."
         ),
     },
     "response_sla_warning": {
-        (
-            'admin'
-        ): (
-            'A ticket is approaching the first-public-response target configured in'
-            ' its linked Support Plan.'
+        ("admin"): (
+            "A ticket is approaching the first-public-response target configured in"
+            " its linked Support Plan."
         ),
-        (
-            'agent'
-        ): (
+        ("agent"): (
             "The first-public-response target in this ticket's Support Plan is "
-            'approaching. Send a public reply to the customer.'
+            "approaching. Send a public reply to the customer."
         ),
     },
     "response_sla_critical": {
-        (
-            'admin'
-        ): (
-            'A ticket has reached the critical percentage of its '
-            'first-public-response Support Plan target.'
+        ("admin"): (
+            "A ticket has reached the critical percentage of its "
+            "first-public-response Support Plan target."
         ),
-        (
-            'agent'
-        ): (
-            'The first-public-response target is at its critical threshold. Send a '
-            'public reply immediately.'
+        ("agent"): (
+            "The first-public-response target is at its critical threshold. Send a "
+            "public reply immediately."
         ),
     },
     "response_sla_breach": {
-        (
-            'admin'
-        ): (
-            'A ticket has breached its first-public-response SLA target from its '
-            'linked Support Plan. Review the breach and escalation.'
+        ("admin"): (
+            "A ticket has breached its first-public-response SLA target from its "
+            "linked Support Plan. Review the breach and escalation."
         ),
-        (
-            'agent'
-        ): (
+        ("agent"): (
             "The first-public-response SLA target from this ticket's Support Plan "
-            'has been exceeded. Send the required public response and follow the '
-            'escalation procedure.'
+            "has been exceeded. Send the required public response and follow the "
+            "escalation procedure."
         ),
     },
     "resolution_sla_warning": {
-        (
-            'admin'
-        ): (
-            'A ticket is approaching the resolution target configured in its linked'
-            ' Support Plan.'
+        ("admin"): (
+            "A ticket is approaching the resolution target configured in its linked"
+            " Support Plan."
         ),
-        (
-            'agent'
-        ): (
-            'The Support Plan resolution target is approaching. Continue working '
-            'the ticket and update its status as appropriate.'
+        ("agent"): (
+            "The Support Plan resolution target is approaching. Continue working "
+            "the ticket and update its status as appropriate."
         ),
     },
     "resolution_sla_critical": {
-        (
-            'admin'
-        ): (
-            'A ticket has reached the critical percentage of its Support Plan '
-            'resolution target.'
+        ("admin"): (
+            "A ticket has reached the critical percentage of its Support Plan "
+            "resolution target."
         ),
-        (
-            'agent'
-        ): (
-            'The Support Plan resolution target is at its critical threshold. '
-            'Prioritize the remaining work.'
+        ("agent"): (
+            "The Support Plan resolution target is at its critical threshold. "
+            "Prioritize the remaining work."
         ),
     },
     "resolution_sla_breach": {
-        (
-            'admin'
-        ): (
-            'A ticket has exceeded its Support Plan resolution target. Review the '
-            'SLA breach and escalation requirements.'
+        ("admin"): (
+            "A ticket has exceeded its Support Plan resolution target. Review the "
+            "SLA breach and escalation requirements."
         ),
-        (
-            'agent'
-        ): (
-            'The Support Plan resolution target has been exceeded. Escalate and '
-            'continue working toward resolution.'
+        ("agent"): (
+            "The Support Plan resolution target has been exceeded. Escalate and "
+            "continue working toward resolution."
         ),
     },
     "unassigned_team_queue": {
-        (
-            'admin'
-        ): (
-            'A new ticket is not assigned to an engineer. Review the support queue '
-            'and assign an eligible agent.'
+        ("admin"): (
+            "A new ticket is not assigned to an engineer. Review the support queue "
+            "and assign an eligible agent."
         ),
     },
     "pending_customer_reminder": {
-        (
-            'customer'
-        ): (
-            'This is a reminder that the support team is waiting for your response.'
-            ' Please reply to the ticket so work can continue.'
+        ("customer"): (
+            "This is a reminder that the support team is waiting for your response."
+            " Please reply to the ticket so work can continue."
         ),
     },
     "resolution_confirmation_reminder": {
-        (
-            'customer'
-        ): (
-            'The support team is waiting for your confirmation of the proposed '
-            'resolution. Open your ticket below to accept the resolution or reopen '
-            'it if the issue is not fixed. Ticket details: {{ticket_url}}'
+        ("customer"): (
+            "The support team is waiting for your confirmation of the proposed "
+            "resolution. Open your ticket below to accept the resolution or reopen "
+            "it if the issue is not fixed. Ticket details: {{ticket_url}}"
         ),
     },
     "auto_closed": {
-        (
-            'customer'
-        ): (
+        ("customer"): (
             "Your ticket was automatically closed under the support team's ticket "
-            'policy. You can contact support and reference this ticket if you still'
-            ' need help.'
+            "policy. You can contact support and reference this ticket if you still"
+            " need help."
         ),
     },
     "daily_summary": {
-        (
-            'admin'
-        ): (
-            'This is the daily overview of open support tickets for administrative '
-            'monitoring.'
+        ("admin"): (
+            "This is the daily overview of open support tickets for administrative "
+            "monitoring."
         ),
-        (
-            'agent'
-        ): (
-            'This is your daily overview of open support tickets for work planning.'
+        ("agent"): (
+            "This is your daily overview of open support tickets for work planning."
         ),
     },
 }
 
 _TEMPLATE_VARIABLES_HELP = (
-    (
-        'Ticket No: {{ticket_no}}\nSubject: {{ticket_subject}}\nCustomer: '
-        '{{customer_name}}\nTicket Portal: {{ticket_url}}\nPriority: '
-        '{{priority}}\nStatus: {{status}}\nSupport Team: '
-        '{{team_name}}\nAssigned To: {{assigned_to}}\nDue Date: '
-        '{{due_date}}\nProject: {{project_name}}\nContract: '
-        '{{contract_no}}\nService: {{service_name}}\nCreated By: '
-        '{{created_by_name}}\nCreated At: {{created_timestamp}}\nLatest Update:'
-        ' {{event_message}}\nResolution: {{resolution}}\n\nGolden Pride Support'
-    )
+    "Ticket No: {{ticket_no}}\nSubject: {{ticket_subject}}\nCustomer: "
+    "{{customer_name}}\nTicket Portal: {{ticket_url}}\nPriority: "
+    "{{priority}}\nStatus: {{status}}\nSupport Team: "
+    "{{team_name}}\nAssigned To: {{assigned_to}}\nDue Date: "
+    "{{due_date}}\nProject: {{project_name}}\nContract: "
+    "{{contract_no}}\nService: {{service_name}}\nCreated By: "
+    "{{created_by_name}}\nCreated At: {{created_timestamp}}\nLatest Update:"
+    " {{event_message}}\nResolution: {{resolution}}\n\nGolden Pride Support"
 )
 
 
@@ -3409,11 +3320,9 @@ def _build_default_email_templates() -> dict[str, dict[str, str]]:
                 }
             else:
                 templates[key] = {
-                    (
-                        'subject'
-                    ): (
-                        f'[Golden Pride] {event_label}'
-                        f' - {{{{ticket_no}}}} - {{{{ticket_subject}}}}'
+                    ("subject"): (
+                        f"[Golden Pride] {event_label}"
+                        f" - {{{{ticket_no}}}} - {{{{ticket_subject}}}}"
                     ),
                     "body": (
                         "Dear {{recipient_name}},\n\n"
@@ -3432,18 +3341,16 @@ DEFAULT_EMAIL_TEMPLATES: dict[str, dict[str, str]] = _build_default_email_templa
 # a role-specific template has already been saved.
 LEGACY_GENERIC_EMAIL_TEMPLATE = {
     "subject": "[CTS] {{event_label}} - {{ticket_no}} - {{ticket_subject}}",
-    (
-        'body'
-    ): (
-        'Dear {{recipient_name}},\n\n{{event_label}} for ticket '
-        '{{ticket_no}}.\n\n{{event_message}}\n\nTicket No: '
-        '{{ticket_no}}\nSubject: {{ticket_subject}}\nCustomer: '
-        '{{customer_name}}\nProject: {{project_name}}\nContract: '
-        '{{contract_no}}\nService: {{service_name}}\nStatus: '
-        '{{status}}\nSupport Team: {{team_name}}\nAssigned To: '
-        '{{assigned_to}}\nCreated By: {{created_by_name}}\nCreated At: '
-        '{{created_timestamp}}\nResolution: {{resolution}}\n\nGolden Pride '
-        'Service Desk'
+    ("body"): (
+        "Dear {{recipient_name}},\n\n{{event_label}} for ticket "
+        "{{ticket_no}}.\n\n{{event_message}}\n\nTicket No: "
+        "{{ticket_no}}\nSubject: {{ticket_subject}}\nCustomer: "
+        "{{customer_name}}\nProject: {{project_name}}\nContract: "
+        "{{contract_no}}\nService: {{service_name}}\nStatus: "
+        "{{status}}\nSupport Team: {{team_name}}\nAssigned To: "
+        "{{assigned_to}}\nCreated By: {{created_by_name}}\nCreated At: "
+        "{{created_timestamp}}\nResolution: {{resolution}}\n\nGolden Pride "
+        "Service Desk"
     ),
 }
 
@@ -3452,8 +3359,8 @@ def _effective_email_templates(
     saved_templates: dict[str, dict[str, str]] | None,
 ) -> dict[str, dict[str, str]]:
     (
-        'Merge defaults and migrate customized single-event templates into role'
-        ' variants.'
+        "Merge defaults and migrate customized single-event templates into role"
+        " variants."
     )
     saved = saved_templates or {}
     result = dict(DEFAULT_EMAIL_TEMPLATES)
@@ -3526,7 +3433,8 @@ def _template_context(
             else (customer.customer_name if customer else "Customer")
         ),
         "recipient_email": (
-            recipient.email if recipient else (customer.email if customer else "")
+            (recipient.email if recipient else (customer.email if customer else ""))
+            or ""
         ),
         "event_label": EMAIL_EVENT_LABELS.get(
             event_key, event_key.replace("_", " ").title()
@@ -3555,15 +3463,15 @@ def _template_context(
             if customer and customer.contact_name
             else (customer.customer_name if customer else "—")
         ),
-        "requester_email": customer.email if customer else "",
+        "requester_email": (customer.email if customer else "") or "",
         "priority": ticket.priority or "—",
         "due_date": ticket.due_date.isoformat() if ticket.due_date else "Not set",
         "ticket_url": (
-            f"{APP_BASE_URL}/user-ticket-detail.html?id={ticket.ticket_id}"
+            f"{APP_BASE_URL}/user-ticket-detail?id={ticket.ticket_id}"
             if APP_BASE_URL
             else (
-                'Configure APP_BASE_URL in the server .env to enable the customer '
-                'ticket link.'
+                "Configure APP_BASE_URL in the server .env to enable the customer "
+                "ticket link."
             )
         ),
         "event_details": message or "—",
@@ -3605,9 +3513,11 @@ def parse_email_template(
 
 
 def _active_admin_users(db: Session) -> list[User]:
-    return db.scalars(
-        select(User).where(User.role == "admin", User.active.is_(True))
-    ).all()
+    return list(
+        db.scalars(
+            select(User).where(User.role == "admin", User.active.is_(True))
+        ).all()
+    )
 
 
 def _ticket_customer_user(db: Session, ticket: Ticket) -> User | None:
@@ -3643,8 +3553,8 @@ def _agent_is_explicitly_assigned(
     db: Session, ticket: Ticket, actor: dict[str, Any]
 ) -> bool:
     (
-        'Team membership grants viewing only; status changes and staff replies '
-        'require the assigned Agent.'
+        "Team membership grants viewing only; status changes and staff replies "
+        "require the assigned Agent."
     )
     assigned_agent = _ticket_assigned_agent(db, ticket)
     try:
@@ -3658,8 +3568,8 @@ def _ticket_notification_recipients(
     db: Session, ticket: Ticket, event: str, actor: dict[str, Any] | None
 ) -> list[User]:
     (
-        'In-app audience. Admins receive every ticket event; staff/customer '
-        'audiences are explicit.'
+        "In-app audience. Admins receive every ticket event; staff/customer "
+        "audiences are explicit."
     )
     admins = _active_admin_users(db)
     agent = _ticket_assigned_agent(db, ticket)
@@ -3988,119 +3898,83 @@ def notify_ticket_event(
     request: Request | None = None,
 ) -> None:
     (
-        'Create role-targeted in-app notices and queue/send configured '
-        'per-recipient emails.'
+        "Create role-targeted in-app notices and queue/send configured "
+        "per-recipient emails."
     )
     try:
         message = {
-            (
-                'ticket_created'
-            ): (
+            ("ticket_created"): (
                 f"{(actor or {}).get('fullname') or 'A user'} created this ticket."
             ),
-            (
-                'ticket_assigned'
-            ): (
-                f'Ticket {ticket.ticket_code or ticket.ticket_id} is assigned to '
+            ("ticket_assigned"): (
+                f"Ticket {ticket.ticket_code or ticket.ticket_id} is assigned to "
                 f"{ticket.assigned or 'an unassigned queue'}."
             ),
             "status_changed": f"Ticket status is now {ticket.status}."
             + (f" {extra}" if extra else ""),
-            (
-                'new_reply'
-            ): (
-                f'A new public reply was added by '
+            ("new_reply"): (
+                f"A new public reply was added by "
                 f"{(actor or {}).get('fullname') or 'a user'}.\n\nReply: {extra}"
             ).strip(),
-            (
-                'internal_note'
-            ): (
-                f'A staff-only internal note was added by '
+            ("internal_note"): (
+                f"A staff-only internal note was added by "
                 f"{(actor or {}).get('fullname') or 'a staff member'}"
-                f'.\n\nInternal note: {extra}'
+                f".\n\nInternal note: {extra}"
             ).strip(),
             "ticket_resolved": f"The ticket was marked {ticket.status}.",
             "resolved": f"The ticket was marked {ticket.status}.",
-            (
-                'pending_customer'
-            ): (
-                'The support team is waiting for a response from the customer.'
+            ("pending_customer"): (
+                "The support team is waiting for a response from the customer."
             ),
             "ticket_closed": "The ticket has been closed.",
             "ticket_reopened": "The ticket has been reopened and needs attention.",
-            (
-                'customer_accepted_resolution'
-            ): (
-                'The customer accepted the proposed resolution.'
+            ("customer_accepted_resolution"): (
+                "The customer accepted the proposed resolution."
             ),
-            (
-                'ticket_updated'
-            ): (
-                f'The support team updated ticket details. {extra}'
+            ("ticket_updated"): (
+                f"The support team updated ticket details. {extra}"
             ).strip(),
-            (
-                'unassigned_team_queue'
-            ): (
-                'This ticket is not assigned. Please review the support queue.'
+            ("unassigned_team_queue"): (
+                "This ticket is not assigned. Please review the support queue."
             ),
-            (
-                'sla_approaching'
-            ): (
-                f'Ticket due date is approaching ('
+            ("sla_approaching"): (
+                f"Ticket due date is approaching ("
                 f"{(ticket.due_date.isoformat() if ticket.due_date else 'not set')}"
-                f').'
+                f")."
             ),
-            (
-                'response_sla_warning'
-            ): (
-                f'First public response is approaching its Support Plan SLA '
-                f'target. {extra}'
+            ("response_sla_warning"): (
+                f"First public response is approaching its Support Plan SLA "
+                f"target. {extra}"
             ).strip(),
-            (
-                'response_sla_critical'
-            ): (
-                f'First public response has reached its critical Support Plan SLA '
-                f'threshold. {extra}'
+            ("response_sla_critical"): (
+                f"First public response has reached its critical Support Plan SLA "
+                f"threshold. {extra}"
             ).strip(),
-            (
-                'response_sla_breach'
-            ): (
-                f'The first public response Support Plan SLA target has been '
-                f'exceeded. {extra}'
+            ("response_sla_breach"): (
+                f"The first public response Support Plan SLA target has been "
+                f"exceeded. {extra}"
             ).strip(),
-            (
-                'resolution_sla_warning'
-            ): (
-                f'The Support Plan resolution target is approaching. {extra}'
+            ("resolution_sla_warning"): (
+                f"The Support Plan resolution target is approaching. {extra}"
             ).strip(),
-            (
-                'resolution_sla_critical'
-            ): (
-                f'The Support Plan resolution target has reached its critical '
-                f'threshold. {extra}'
+            ("resolution_sla_critical"): (
+                f"The Support Plan resolution target has reached its critical "
+                f"threshold. {extra}"
             ).strip(),
-            (
-                'resolution_sla_breach'
-            ): (
-                f'The Support Plan resolution target has been exceeded. {extra}'
+            ("resolution_sla_breach"): (
+                f"The Support Plan resolution target has been exceeded. {extra}"
             ).strip(),
-            (
-                'pending_customer_reminder'
-            ): (
-                'We are still waiting for the information requested on your ticket.'
-                ' Please reply so support can continue.'
+            ("pending_customer_reminder"): (
+                "We are still waiting for the information requested on your ticket."
+                " Please reply so support can continue."
             ),
-            (
-                'resolution_confirmation_reminder'
-            ): (
-                'Your ticket is marked Resolved. Please confirm whether the issue '
-                'is fixed or reopen it if you still need help.'
+            ("resolution_confirmation_reminder"): (
+                "Your ticket is marked Resolved. Please confirm whether the issue "
+                "is fixed or reopen it if you still need help."
             ),
-            (
-                'auto_closed'
-            ): (
-                'Your ticket was automatically closed after remaining in Resolved '
-                'status for the configured confirmation period.'
+            ("auto_closed"): (
+                "Your ticket was automatically closed after remaining in Resolved "
+                "status for the configured confirmation period."
             ),
         }.get(event, f"Ticket update: {event.replace('_', ' ')}.")
         _create_ticket_in_app_notifications(db, event, ticket, actor, message)
@@ -4190,8 +4064,8 @@ def notify_ticket_event(
             "NOTIFICATION_CREATED",
             "Notifications",
             (
-                f'Created in-app notifications for {event} on '
-                f'{ticket.ticket_code or ticket.ticket_id}'
+                f"Created in-app notifications for {event} on "
+                f"{ticket.ticket_code or ticket.ticket_id}"
             ),
             request=request,
             entity_id=ticket.ticket_id,
@@ -4222,19 +4096,15 @@ def _smtp_auth(server: smtplib.SMTP, cfg: dict[str, Any]) -> None:
         return
     if authentication != "Username and password":
         raise RuntimeError(
-            (
-                'Unsupported SMTP authentication method. Choose Username and '
-                'password or No authentication.'
-            )
+            "Unsupported SMTP authentication method. Choose Username and "
+            "password or No authentication."
         )
     username = str(cfg.get("smtp_username") or "").strip()
     password = str(cfg.get("smtp_password") or "")
     if not username or not password:
         raise RuntimeError(
-            (
-                'SMTP username and password are required. Enter the SMTP password '
-                'or App Password, then save the settings.'
-            )
+            "SMTP username and password are required. Enter the SMTP password "
+            "or App Password, then save the settings."
         )
     server.login(username, password)
 
@@ -4278,9 +4148,9 @@ def create_role_permission(
         db.commit()
     except IntegrityError as exc:
         db.rollback()
-        raise HTTPException(status_code=400, detail=(
-            'Could not save role permissions.'
-        )) from exc
+        raise HTTPException(
+            status_code=400, detail=("Could not save role permissions.")
+        ) from exc
     db.refresh(row)
     return serialize_row(db, "role-permissions", row)
 
@@ -4369,8 +4239,8 @@ def customer_accept_ticket_resolution(
         "ACCEPT_RESOLUTION",
         "Tickets",
         (
-            f'Customer accepted the resolution for '
-            f'{ticket.ticket_code or ticket.ticket_id}'
+            f"Customer accepted the resolution for "
+            f"{ticket.ticket_code or ticket.ticket_id}"
         ),
         request=request,
         entity_id=ticket.ticket_id,
@@ -4392,10 +4262,8 @@ def customer_accept_ticket_resolution(
     return {
         "ticket_id": ticket.ticket_id,
         "status": ticket.status,
-        (
-            'message'
-        ): (
-            'Thank you. You accepted the resolution and the ticket is now closed.'
+        ("message"): (
+            "Thank you. You accepted the resolution and the ticket is now closed."
         ),
     }
 
@@ -4422,8 +4290,7 @@ def customer_reopen_ticket(
         raise HTTPException(
             status_code=409,
             detail=(
-                'Only a Resolved or Closed ticket can be reopened using this '
-                'action.'
+                "Only a Resolved or Closed ticket can be reopened using this " "action."
             ),
         )
 
@@ -4437,8 +4304,8 @@ def customer_reopen_ticket(
         "REOPEN",
         "Tickets",
         (
-            f'Customer reopened {ticket.ticket_code or ticket.ticket_id}'
-            f' because the issue is not resolved'
+            f"Customer reopened {ticket.ticket_code or ticket.ticket_id}"
+            f" because the issue is not resolved"
         ),
         request=request,
         entity_id=ticket.ticket_id,
@@ -4460,11 +4327,9 @@ def customer_reopen_ticket(
     return {
         "ticket_id": ticket.ticket_id,
         "status": ticket.status,
-        (
-            'message'
-        ): (
-            'Your ticket has been reopened. The support team will continue working '
-            'on it.'
+        ("message"): (
+            "Your ticket has been reopened. The support team will continue working "
+            "on it."
         ),
     }
 
@@ -4492,16 +4357,16 @@ def create_ticket_reply(
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    'This ticket has not been assigned to your account or Support '
-                    'Team.'
+                    "This ticket has not been assigned to your account or Support "
+                    "Team."
                 ),
             )
         if not _agent_is_explicitly_assigned(db, ticket, actor):
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    'Only the Agent explicitly assigned to this ticket can send '
-                    'replies or internal notes.'
+                    "Only the Agent explicitly assigned to this ticket can send "
+                    "replies or internal notes."
                 ),
             )
     if payload.is_internal and actor["role"] not in {"admin", "agent"}:
@@ -4562,7 +4427,7 @@ def create_ticket_reply(
 
 
 # ---------- Database-backed CRUD for every ERD module ----------
-RESOURCE_MODELS: dict[str, type[Base]] = {
+RESOURCE_MODELS: dict[str, type[Any]] = {
     "tickets": Ticket,
     "customers": Customer,
     "contacts": Contact,
@@ -4635,6 +4500,39 @@ def assign_generated_code(db: Session, resource: str, row: Any) -> str | None:
     current = getattr(row, field_name, None)
     if current and not str(current).startswith("AUTO-TMP-"):
         return str(current)
+    if resource == "tickets":
+        month_key = yangon_today().strftime("%Y%m")
+        lock_key = f"golden-pride-code:tickets:{month_key}"
+
+        if engine.dialect.name == "postgresql":
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": lock_key},
+            )
+
+        column = getattr(model, field_name)
+        pattern = re.compile(rf"^{re.escape(prefix)}-{month_key}-(\d+)$")
+        used_numbers = []
+
+        for value in db.scalars(
+            select(column).where(column.like(f"{prefix}-{month_key}-%"))
+        ).all():
+            match = pattern.fullmatch(str(value or ""))
+            if match:
+                used_numbers.append(int(match.group(1)))
+
+        sequence = max(used_numbers, default=0) + 1
+        code = f"{prefix}-{month_key}-{sequence:04d}"
+
+        while (
+            db.scalar(select(getattr(model, pk_name)).where(column == code)) is not None
+        ):
+            sequence += 1
+            code = f"{prefix}-{month_key}-{sequence:04d}"
+
+        setattr(row, field_name, code)
+        db.flush()
+        return code
     year = yangon_today().year
     lock_key = f"golden-pride-code:{resource}:{year}"
     if engine.dialect.name == "postgresql":
@@ -4747,9 +4645,9 @@ def check_resource_access(resource: str, actor: dict[str, Any], operation: str) 
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    'Agents cannot create or delete tickets. The assigned Agent may'
-                    ' change ticket status and use the permitted conversation '
-                    'tools.'
+                    "Agents cannot create or delete tickets. The assigned Agent may"
+                    " change ticket status and use the permitted conversation "
+                    "tools."
                 ),
             )
         if resource in {
@@ -4781,8 +4679,7 @@ def check_resource_access(resource: str, actor: dict[str, Any], operation: str) 
         raise HTTPException(
             status_code=403,
             detail=(
-                'Your customer role does not have permission for this '
-                'module/action.'
+                "Your customer role does not have permission for this " "module/action."
             ),
         )
     raise HTTPException(status_code=403, detail="Access denied.")
@@ -4808,9 +4705,9 @@ def coerce_value(column_type: Any, value: Any, key: str) -> Any:
         try:
             return float(value)
         except (TypeError, ValueError):
-            raise HTTPException(status_code=422, detail=(
-                f'{key} must be a number.'
-            )) from None
+            raise HTTPException(
+                status_code=422, detail=(f"{key} must be a number.")
+            ) from None
     if isinstance(column_type, Date):
         if isinstance(value, date) and not isinstance(value, datetime):
             return value
@@ -4917,7 +4814,7 @@ def clean_payload(
                     status_code=422,
                     detail=(
                         f"{key.replace('_', ' ').title()}"
-                        f' must be a whole number from 0 to 99.'
+                        f" must be a whole number from 0 to 99."
                     ),
                 )
         for key in ("response_sla", "resolution_sla"):
@@ -5191,8 +5088,8 @@ def validate_primary_contact(
         raise HTTPException(
             status_code=409,
             detail=(
-                'This customer already has a Primary Contact. Choose another '
-                'contact type.'
+                "This customer already has a Primary Contact. Choose another "
+                "contact type."
             ),
         )
 
@@ -5231,12 +5128,12 @@ def validate_customer_relationships(
         ):
             related_id = value(key)
             if related_id:
-                related = db.get(model, related_id)
+                related: Any = db.get(model, related_id)
                 if not related:
                     raise HTTPException(
                         status_code=422,
                         detail=(
-                            f'Select an existing '
+                            f"Select an existing "
                             f"{key.replace('_id', '').replace('_', ' ')}."
                         ),
                     )
@@ -5244,9 +5141,9 @@ def validate_customer_relationships(
                     raise HTTPException(
                         status_code=422,
                         detail=(
-                            f'The selected '
+                            f"The selected "
                             f"{key.replace('_id', '').replace('_', ' ')}"
-                            f' does not belong to the selected customer.'
+                            f" does not belong to the selected customer."
                         ),
                     )
         # A Ticket may use only the Support Plan linked to its selected Contract.
@@ -5266,8 +5163,8 @@ def validate_customer_relationships(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'The Support Plan must be the plan linked to the selected '
-                    'Contract.'
+                    "The Support Plan must be the plan linked to the selected "
+                    "Contract."
                 ),
             )
         if not contract and plan_id and existing is None:
@@ -5378,8 +5275,8 @@ def validate_record_dates(
     resource: str, data: dict[str, Any], existing: Any | None = None
 ) -> None:
     (
-        'Enforce Yangon-local dates: no past dates and no same-day '
-        'project/contract ranges.'
+        "Enforce Yangon-local dates: no past dates and no same-day "
+        "project/contract ranges."
     )
     today = yangon_today()
     if resource == "tickets":
@@ -5425,8 +5322,8 @@ def validate_record_dates(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f'Start Date cannot be earlier than today ({today.isoformat()}'
-                    f').'
+                    f"Start Date cannot be earlier than today ({today.isoformat()}"
+                    f")."
                 ),
             )
         if end is not None and end < today:
@@ -5439,17 +5336,17 @@ def validate_record_dates(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    f'{label}'
-                    f' End Date must be later than Start Date. Same-day dates are '
-                    f'not allowed.'
+                    f"{label}"
+                    f" End Date must be later than Start Date. Same-day dates are "
+                    f"not allowed."
                 ),
             )
 
 
 def validate_contact_fields(resource: str, data: dict[str, Any]) -> None:
     (
-        'Validate phone numbers and email addresses before writing them to the '
-        'database.'
+        "Validate phone numbers and email addresses before writing them to the "
+        "database."
     )
     if "phone" in data and data.get("phone") not in (None, ""):
         phone = str(data["phone"]).strip()
@@ -5458,8 +5355,8 @@ def validate_contact_fields(resource: str, data: dict[str, Any]) -> None:
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'Phone number must contain 1 to 15 digits, with an optional '
-                    'leading +. Hyphens and spaces are not allowed.'
+                    "Phone number must contain 1 to 15 digits, with an optional "
+                    "leading +. Hyphens and spaces are not allowed."
                 ),
             )
         data["phone"] = phone
@@ -5540,7 +5437,7 @@ def validate_ticket_assignment(
                 status_code=422,
                 detail=(
                     "Assigned Agent must belong to the ticket's selected Support "
-                    'Team.'
+                    "Team."
                 ),
             )
         if _agent_has_unresolved_assignment(
@@ -5566,9 +5463,9 @@ def validate_ticket_assignment(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f'{agent.fullname} is unavailable because {busy_code}'
-                    f' is still unresolved. Resolve or close that ticket before '
-                    f'assigning another one.'
+                    f"{agent.fullname} is unavailable because {busy_code}"
+                    f" is still unresolved. Resolve or close that ticket before "
+                    f"assigning another one."
                 ),
             )
 
@@ -5686,9 +5583,9 @@ def integrity_error_message(exc: IntegrityError, resource: str, operation: str) 
             original,
         )
         return (
-            'A selected related record no longer exists or is not linked correctly.'
-            ' Refresh the page and reselect the Customer, Project, Contact, '
-            'Contract, Support Plan, Team, Service, or Asset.'
+            "A selected related record no longer exists or is not linked correctly."
+            " Refresh the page and reselect the Customer, Project, Contact, "
+            "Contract, Support Plan, Team, Service, or Asset."
         )
     if (
         "not null constraint failed" in lowered
@@ -5713,8 +5610,8 @@ def integrity_error_message(exc: IntegrityError, resource: str, operation: str) 
     )
     return (
         f"Could not {operation} this {resource.rstrip('s')}"
-        f' record because one of its values or relationships conflicts with '
-        f'the database. Check required fields and linked records.'
+        f" record because one of its values or relationships conflicts with "
+        f"the database. Check required fields and linked records."
     )
 
 
@@ -5737,8 +5634,8 @@ def ensure_customer_login_account(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'General Email is required because each Customer profile must '
-                    'have a linked Customer login account.'
+                    "General Email is required because each Customer profile must "
+                    "have a linked Customer login account."
                 ),
             )
         return None, False
@@ -5749,8 +5646,8 @@ def ensure_customer_login_account(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    'This email address is already used by an Admin or Agent '
-                    'account. Use a different Customer email address.'
+                    "This email address is already used by an Admin or Agent "
+                    "account. Use a different Customer email address."
                 ),
             )
         existing.email = email
@@ -5785,9 +5682,9 @@ def ensure_customer_login_account(
         "CREATE",
         "users",
         (
-            f'Created Customer login account linked to customer '
-            f'{customer.customer_name} ({email}'
-            f'). A temporary password must be issued by Admin.'
+            f"Created Customer login account linked to customer "
+            f"{customer.customer_name} ({email}"
+            f"). A temporary password must be issued by Admin."
         ),
         entity_id=linked_user.user_id,
         entity_label=f"{linked_user.fullname} ({linked_user.email})",
@@ -5835,8 +5732,8 @@ def create_resource(
             status_code=400,
             detail=(
                 f"Could not prepare this {resource.rstrip('s')}"
-                f' record. Refresh the page and verify the selected values and '
-                f'related records.'
+                f" record. Refresh the page and verify the selected values and "
+                f"related records."
             ),
         ) from exc
 
@@ -5845,8 +5742,8 @@ def create_resource(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'General Email is required because each Customer profile must '
-                    'have a linked Customer login account.'
+                    "General Email is required because each Customer profile must "
+                    "have a linked Customer login account."
                 ),
             )
         duplicate_customer = db.scalar(
@@ -5856,8 +5753,8 @@ def create_resource(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    'A Customer profile already exists with this email address. '
-                    'Open that customer record instead of creating a duplicate.'
+                    "A Customer profile already exists with this email address. "
+                    "Open that customer record instead of creating a duplicate."
                 ),
             )
         existing_user = db.scalar(
@@ -5867,8 +5764,8 @@ def create_resource(
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    'This email address is already used by an Admin or Agent '
-                    'account. Use a different Customer email address.'
+                    "This email address is already used by an Admin or Agent "
+                    "account. Use a different Customer email address."
                 ),
             )
     if resource == "users":
@@ -5907,8 +5804,8 @@ def create_resource(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'A Support Team must contain at least 1 and no more than 4 '
-                    'Agents.'
+                    "A Support Team must contain at least 1 and no more than 4 "
+                    "Agents."
                 ),
             )
     if resource == "plans":
@@ -5923,8 +5820,8 @@ def create_resource(
             raise HTTPException(
                 status_code=400,
                 detail=(
-                    'Your account is not linked to a customer record. Ask an '
-                    'administrator to link it.'
+                    "Your account is not linked to a customer record. Ask an "
+                    "administrator to link it."
                 ),
             )
         customer_service = (
@@ -5939,7 +5836,7 @@ def create_resource(
             )
         # Related records are optional; when supplied, they must belong to the signed-in
         # customer.
-        for key, model in (
+        for key, related_model in (
             ("project_id", Project),
             ("contact_id", Contact),
             ("contract_id", Contract),
@@ -5947,14 +5844,14 @@ def create_resource(
         ):
             related_id = data.get(key)
             if related_id:
-                related = db.get(model, related_id)
-                if not related or related.customer_id != cust_id:
+                related = db.get(related_model, related_id)
+                if not related or getattr(related, "customer_id", None) != cust_id:
                     raise HTTPException(
                         status_code=422,
                         detail=(
-                            f'The selected '
+                            f"The selected "
                             f"{key.replace('_id', '').replace('_', ' ')}"
-                            f' does not belong to your customer account.'
+                            f" does not belong to your customer account."
                         ),
                     )
         mapped_team = (
@@ -6016,8 +5913,6 @@ def create_resource(
         validate_primary_contact(db, data)
     if resource == "tickets":
         validate_ticket_prerequisites(db, data)
-        if actor["role"] == "customer":
-            validate_customer_ticket_support_hours(db, data)
     if resource == "users" and "active" not in data:
         data["active"] = True
     model = RESOURCE_MODELS[resource]
@@ -6089,9 +5984,9 @@ def create_resource(
                     "CONSOLIDATE",
                     "Tickets",
                     (
-                        f'Closed duplicate ticket {duplicate_code} in favor of '
-                        f'{retained_code} for Project ID {row.project_id}'
-                        f' and Request Type {row.service_code}.'
+                        f"Closed duplicate ticket {duplicate_code} in favor of "
+                        f"{retained_code} for Project ID {row.project_id}"
+                        f" and Request Type {row.service_code}."
                     ),
                     request=request,
                     entity_id=duplicate.ticket_id,
@@ -6174,8 +6069,8 @@ def create_resource(
                         (
                             "ticket_closed",
                             (
-                                f'Closed as a duplicate and consolidated into '
-                                f'{retained_code}. Previous status: {old_status}.'
+                                f"Closed as a duplicate and consolidated into "
+                                f"{retained_code}. Previous status: {old_status}."
                             ),
                         )
                     ],
@@ -6191,8 +6086,8 @@ def create_resource(
         raise HTTPException(
             status_code=400,
             detail=(
-                f'Could not create {resource}'
-                f' record. Check required fields and relationships.'
+                f"Could not create {resource}"
+                f" record. Check required fields and relationships."
             ),
         ) from exc
     response_data = serialize_row(db, resource, row)
@@ -6221,9 +6116,9 @@ def get_resource(
         try:
             lookup = int(item_id)
         except ValueError:
-            raise HTTPException(status_code=422, detail=(
-                'Record ID must be an integer.'
-            )) from None
+            raise HTTPException(
+                status_code=422, detail=("Record ID must be an integer.")
+            ) from None
     row = db.get(model, lookup)
     if not row or (actor["role"] != "admin" and not bool(getattr(row, "active", True))):
         raise HTTPException(status_code=404, detail="Record not found.")
@@ -6270,9 +6165,9 @@ def update_resource(
         try:
             lookup = int(item_id)
         except ValueError:
-            raise HTTPException(status_code=422, detail=(
-                'Record ID must be an integer.'
-            )) from None
+            raise HTTPException(
+                status_code=422, detail=("Record ID must be an integer.")
+            ) from None
     row = db.get(model, lookup)
     if not row or (actor["role"] != "admin" and not bool(getattr(row, "active", True))):
         raise HTTPException(status_code=404, detail="Record not found.")
@@ -6300,8 +6195,8 @@ def update_resource(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'You can edit only the Subject, Description, Priority and '
-                    'Attachment Reference.'
+                    "You can edit only the Subject, Description, Priority and "
+                    "Attachment Reference."
                 ),
             )
     if actor["role"] == "agent" and resource == "tickets":
@@ -6309,16 +6204,16 @@ def update_resource(
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    'This ticket is not assigned to your Agent account or Support '
-                    'Team.'
+                    "This ticket is not assigned to your Agent account or Support "
+                    "Team."
                 ),
             )
         if not _agent_is_explicitly_assigned(db, row, actor):
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    'Only the Agent explicitly assigned to this ticket can change '
-                    'its status.'
+                    "Only the Agent explicitly assigned to this ticket can change "
+                    "its status."
                 ),
             )
         unexpected_fields = set(payload) - {"status"}
@@ -6326,8 +6221,8 @@ def update_resource(
             raise HTTPException(
                 status_code=403,
                 detail=(
-                    'Agents may change only the ticket status. Priority, '
-                    'assignment, due date and ticket details are Admin-only.'
+                    "Agents may change only the ticket status. Priority, "
+                    "assignment, due date and ticket details are Admin-only."
                 ),
             )
         if "status" not in payload:
@@ -6348,8 +6243,8 @@ def update_resource(
             raise HTTPException(
                 status_code=422,
                 detail=(
-                    'Status must be Open, In progress, Pending Customer, Resolved, '
-                    'or Closed.'
+                    "Status must be Open, In progress, Pending Customer, Resolved, "
+                    "or Closed."
                 ),
             )
         payload = {"status": status_aliases[selected_status]}
@@ -6441,7 +6336,7 @@ def update_resource(
             linked_user.fullname = (
                 str(row.contact_name or row.customer_name).strip() or row.customer_name
             )
-            linked_user.email = (row.email or old_customer_email).strip().lower()
+            linked_user.email = (row.email or old_customer_email or "").strip().lower()
             linked_user.active = bool(row.active)
         elif row.email:
             # Older Customer profiles may pre-date automatic login creation.
@@ -6598,8 +6493,8 @@ def update_resource(
                         event_key="customer_profile_updated",
                         title="Your customer profile was updated",
                         message=(
-                            'An administrator updated your customer profile '
-                            'information.'
+                            "An administrator updated your customer profile "
+                            "information."
                         ),
                         actor_name=actor.get("fullname"),
                         actor_role=actor.get("role"),
@@ -6672,8 +6567,8 @@ def toggle_user_active(
         raise HTTPException(
             status_code=400,
             detail=(
-                'This action is available for Agent and Admin accounts. Customer '
-                'status is managed from Customers.'
+                "This action is available for Agent and Admin accounts. Customer "
+                "status is managed from Customers."
             ),
         )
 
@@ -6755,9 +6650,9 @@ def toggle_resource_active(
         try:
             lookup = int(item_id)
         except ValueError:
-            raise HTTPException(status_code=422, detail=(
-                'Record ID must be an integer.'
-            )) from None
+            raise HTTPException(
+                status_code=422, detail=("Record ID must be an integer.")
+            ) from None
     row = db.get(model, lookup)
     if row is None:
         raise HTTPException(status_code=404, detail="Record not found.")
@@ -6788,11 +6683,9 @@ def toggle_resource_active(
         "resource": resource,
         "id": getattr(row, pk),
         "active": new_active,
-        (
-            'message'
-        ): (
+        ("message"): (
             f"{resource.rstrip('s').replace('-', ' ').title()} {status_label}"
-            f' successfully.'
+            f" successfully."
         ),
     }
 
@@ -6815,9 +6708,9 @@ def delete_resource(
         try:
             lookup = int(item_id)
         except ValueError:
-            raise HTTPException(status_code=422, detail=(
-                'Record ID must be an integer.'
-            )) from None
+            raise HTTPException(
+                status_code=422, detail=("Record ID must be an integer.")
+            ) from None
     row = db.get(model, lookup)
     if not row:
         raise HTTPException(status_code=404, detail="Record not found.")
@@ -6865,14 +6758,16 @@ def delete_resource(
         ).all()
 
         # A customer portal account is linked to its organization by email.
-        customer_users = []
+        customer_users: list[User] = []
         if row.email:
-            customer_users = db.scalars(
-                select(User).where(
-                    func.lower(User.role) == "customer",
-                    func.lower(User.email) == row.email.strip().lower(),
-                )
-            ).all()
+            customer_users = list(
+                db.scalars(
+                    select(User).where(
+                        func.lower(User.role) == "customer",
+                        func.lower(User.email) == row.email.strip().lower(),
+                    )
+                ).all()
+            )
         customer_user_ids = [user.user_id for user in customer_users]
 
         reply_conditions = []
@@ -7024,17 +6919,15 @@ def delete_resource(
         raise HTTPException(
             status_code=409,
             detail=(
-                'This record is still referenced by other records and cannot be '
-                'deleted.'
+                "This record is still referenced by other records and cannot be "
+                "deleted."
             ),
         ) from exc
     if resource == "users":
         return {
-            (
-                'message'
-            ): (
-                f'User deleted successfully. {related_ticket_count}'
-                f' related ticket(s) and their replies were also deleted.'
+            ("message"): (
+                f"User deleted successfully. {related_ticket_count}"
+                f" related ticket(s) and their replies were also deleted."
             )
         }
     if resource == "customers":
@@ -7074,7 +6967,7 @@ def seed_database() -> None:
                     auto_assign=True,
                     assignment_method="Round robin",
                     description=(
-                        'Database connection, performance and availability support'
+                        "Database connection, performance and availability support"
                     ),
                 ),
                 ServiceCatalog(
@@ -7504,8 +7397,8 @@ def seed_database() -> None:
                     RolePermission(
                         role_key="agent",
                         description=(
-                            'View tickets assigned to the support team and linked '
-                            'service records'
+                            "View tickets assigned to the support team and linked "
+                            "service records"
                         ),
                         permissions_json=json.dumps(
                             {
@@ -7519,7 +7412,7 @@ def seed_database() -> None:
                     RolePermission(
                         role_key="customer",
                         description=(
-                            'View own tickets, reply and submit service requests'
+                            "View own tickets, reply and submit service requests"
                         ),
                         permissions_json=json.dumps(
                             {
@@ -7541,7 +7434,7 @@ def seed_database() -> None:
                             "authentication": "Username and password",
                             "allow_self_signed_certificate": False,
                             "smtp_username": "",
-                            "smtp_password": str(),
+                            "smtp_password": _EMPTY_TEXT,
                             "from_name": "Golden Pride Support",
                             "from_email": "",
                             "reply_to_email": "",
@@ -7640,8 +7533,8 @@ def ensure_initial_admin_password() -> None:
         db.commit()
         logger.warning(
             (
-                'Initial Admin password generated. Read the one-time credentials '
-                'file at: %s'
+                "Initial Admin password generated. Read the one-time credentials "
+                "file at: %s"
             ),
             INITIAL_ADMIN_CREDENTIALS_FILE,
         )
@@ -7728,13 +7621,16 @@ def ensure_default_support_teams() -> None:
     db = SessionLocal()
     try:
         existing_names = {
-            name.casefold() for name in db.scalars(select(Team.team_name)).all()
+            name.casefold()
+            for name in db.scalars(select(Team.team_name)).all()
+            if name is not None
         }
         used_codes = {
             code.casefold()
             for code in db.scalars(
                 select(Team.team_code).where(Team.team_code.is_not(None))
             ).all()
+            if code is not None
         }
         added = False
         for code, name, description in defaults:
@@ -7765,8 +7661,8 @@ def _parse_sla_minutes(value: str | None, plan: Plan) -> float | None:
         return None
     match = re.search(
         (
-            '(\\d+(?:\\.\\d+)?)\\s*(business\\s+days?|days?|d|hours?|hrs?|h|minutes'
-            '?|mins?|m)\\b'
+            "(\\d+(?:\\.\\d+)?)\\s*(business\\s+days?|days?|d|hours?|hrs?|h|minutes"
+            "?|mins?|m)\\b"
         ),
         raw,
     )
@@ -7969,11 +7865,11 @@ def _elapsed_resolution_sla_minutes(
     db: Session, ticket: Ticket, now_utc: datetime, plan: Plan
 ) -> float:
     (
-        'Count Support-Plan minutes while work is active; Pending Customer '
-        'pauses the clock.\n\n    Status transitions are read from the existing'
-        ' ticket audit history, so this\n    behaviour does not require a '
-        'database schema migration. Resolved/Closed stop\n    the clock; '
-        'reopening resumes the remaining elapsed-time calculation.\n    '
+        "Count Support-Plan minutes while work is active; Pending Customer "
+        "pauses the clock.\n\n    Status transitions are read from the existing"
+        " ticket audit history, so this\n    behaviour does not require a "
+        "database schema migration. Resolved/Closed stop\n    the clock; "
+        "reopening resumes the remaining elapsed-time calculation.\n    "
     )
     start = ticket.created_at or ticket.updated_at
     if start is None:
@@ -7988,7 +7884,7 @@ def _elapsed_resolution_sla_minutes(
     logs = db.scalars(
         select(AuditLog)
         .where(
-            AuditLog.module == "Tickets",
+            func.lower(AuditLog.module) == "tickets",
             AuditLog.entity_id == str(ticket.ticket_id),
             AuditLog.action == "UPDATE",
             AuditLog.created_at >= start.replace(tzinfo=None),
@@ -8057,11 +7953,9 @@ def _sla_milestone_message(
     target = str(target_value or "configured target")
     elapsed = f"{elapsed_minutes:.1f} active minutes"
     return (
-        (
-            f'Support Plan: {plan.plan_name} ({plan.plan_type}). Target: {target} ('
-            f'{target_minutes:g} active minutes). Elapsed: {elapsed}; '
-            f'{percentage:.0f}% of target.'
-        )
+        f"Support Plan: {plan.plan_name} ({plan.plan_type}). Target: {target} ("
+        f"{target_minutes:g} active minutes). Elapsed: {elapsed}; "
+        f"{percentage:.0f}% of target."
     )
 
 
@@ -8077,8 +7971,8 @@ def _send_sla_milestones(
     completed: bool = False,
 ) -> int:
     (
-        'Send every crossed SLA milestone once; completed tickets only get late'
-        ' breaches.'
+        "Send every crossed SLA milestone once; completed tickets only get late"
+        " breaches."
     )
     progress = (elapsed_minutes / target_minutes) * 100.0 if target_minutes > 0 else 0.0
     prefix = "response" if kind == "response" else "resolution"
@@ -8175,41 +8069,45 @@ def run_customer_ticket_schedule_scan(
 ) -> dict[str, int]:
     """Run one-shot customer reminders and optional automatic closure policies."""
     now_utc = now_utc or datetime.utcnow()
-    pending_minutes = int(
-        cfg.get("pending_customer_reminder_minutes")
-        if cfg.get("pending_customer_reminder_minutes") is not None
-        else (
-            int(cfg["pending_customer_reminder_hours"]) * 60
-            if cfg.get("pending_customer_reminder_hours") is not None
-            else 5
-        )
-    )
-    resolution_minutes = int(
-        cfg.get("resolution_confirmation_reminder_minutes")
-        if cfg.get("resolution_confirmation_reminder_minutes") is not None
-        else (
-            int(cfg["resolution_confirmation_reminder_days"]) * 1440
-            if cfg.get("resolution_confirmation_reminder_days") is not None
-            else 5
-        )
-    )
-    auto_close_minutes = int(
-        cfg.get("auto_close_resolved_minutes")
-        if cfg.get("auto_close_resolved_minutes") is not None
-        else (
-            int(cfg["auto_close_resolved_days"]) * 1440
-            if cfg.get("auto_close_resolved_days") is not None
-            else 10
-        )
-    )
+
+    pending_legacy = cfg.get("pending_customer_reminder_hours")
+    resolution_legacy = cfg.get("resolution_confirmation_reminder_days")
+    auto_close_legacy = cfg.get("auto_close_resolved_days")
+
+    pending_minutes_value = cfg.get("pending_customer_reminder_minutes")
+    if pending_minutes_value is not None:
+        pending_minutes = int(pending_minutes_value)
+    elif pending_legacy is not None:
+        pending_minutes = int(pending_legacy) * 60
+    else:
+        pending_minutes = 5
+
+    resolution_minutes_value = cfg.get("resolution_confirmation_reminder_minutes")
+    if resolution_minutes_value is not None:
+        resolution_minutes = int(resolution_minutes_value)
+    elif resolution_legacy is not None:
+        resolution_minutes = int(resolution_legacy) * 1440
+    else:
+        resolution_minutes = 5
+
+    auto_close_minutes_value = cfg.get("auto_close_resolved_minutes")
+    if auto_close_minutes_value is not None:
+        auto_close_minutes = int(auto_close_minutes_value)
+    elif auto_close_legacy is not None:
+        auto_close_minutes = int(auto_close_legacy) * 1440
+    else:
+        auto_close_minutes = 10
+
     pending_minutes = max(1, min(43200, pending_minutes))
     resolution_minutes = max(1, min(43200, resolution_minutes))
     auto_close_minutes = max(0, min(129600, auto_close_minutes))
+
     counts = {
         "pending_customer_reminder": 0,
         "resolution_confirmation_reminder": 0,
         "auto_closed": 0,
     }
+
     rows = db.scalars(
         select(Ticket).where(
             Ticket.active.is_(True),
@@ -8223,9 +8121,11 @@ def run_customer_ticket_schedule_scan(
             ),
         )
     ).all()
+
     for ticket in rows:
         status = str(ticket.status or "").strip().lower()
         changed_at = ticket.status_changed_at or ticket.updated_at
+
         if changed_at and status in {
             "pending customer",
             "pending_customer",
@@ -8238,8 +8138,10 @@ def run_customer_ticket_schedule_scan(
             ):
                 notify_ticket_event(db, "pending_customer_reminder", ticket, None)
                 counts["pending_customer_reminder"] += 1
+
         if changed_at and status == "resolved":
             age = now_utc - changed_at
+
             if age >= timedelta(
                 minutes=resolution_minutes
             ) and not _ticket_has_event_notification(
@@ -8249,36 +8151,41 @@ def run_customer_ticket_schedule_scan(
                     db, "resolution_confirmation_reminder", ticket, None
                 )
                 counts["resolution_confirmation_reminder"] += 1
+
             if auto_close_minutes > 0 and age >= timedelta(minutes=auto_close_minutes):
                 ticket.status = "Closed"
                 ticket.status_changed_at = now_utc
                 ticket.updated_at = now_utc
+
                 log_action(
                     db,
                     None,
                     "AUTO_CLOSE",
                     "Tickets",
                     (
-                        f'Automatically closed ticket '
-                        f'{ticket.ticket_code or ticket.ticket_id} after '
-                        f'{auto_close_minutes} minutes in Resolved status.'
+                        f"Automatically closed ticket "
+                        f"{ticket.ticket_code or ticket.ticket_id} after "
+                        f"{auto_close_minutes} minutes in Resolved status."
                     ),
                     entity_id=ticket.ticket_id,
                     entity_label=ticket.ticket_code or f"TKT-{ticket.ticket_id}",
                 )
+
                 db.commit()
+
                 notify_ticket_event(
                     db,
                     "auto_closed",
                     ticket,
                     None,
                     (
-                        f'Ticket was automatically closed after '
-                        f'{auto_close_minutes}'
-                        f' minutes without a resolution response.'
+                        f"Ticket was automatically closed after "
+                        f"{auto_close_minutes}"
+                        f" minutes without a resolution response."
                     ),
                 )
                 counts["auto_closed"] += 1
+
     return counts
 
 
@@ -8320,8 +8227,8 @@ def run_resolution_sla_scan(db: Session, now_utc: datetime | None = None) -> int
 
 async def scheduled_ticket_event_loop() -> None:
     (
-        'Check response SLA, resolution SLA, and customer follow-up schedules '
-        'once per minute.'
+        "Check response SLA, resolution SLA, and customer follow-up schedules "
+        "once per minute."
     )
     while True:
         db = SessionLocal()
@@ -8363,9 +8270,9 @@ async def daily_summary_loop() -> None:
                                 "EMAIL_SKIPPED",
                                 "Email notifications",
                                 (
-                                    f'Daily summary {run_date}'
-                                    f'; Email Service or SMTP settings are '
-                                    f'disabled/incomplete'
+                                    f"Daily summary {run_date}"
+                                    f"; Email Service or SMTP settings are "
+                                    f"disabled/incomplete"
                                 ),
                             )
                         else:
@@ -8382,7 +8289,7 @@ async def daily_summary_loop() -> None:
                             lines = [
                                 (
                                     f"{t.ticket_code or 'TKT-' + str(t.ticket_id)}"
-                                    f' | {t.status} | {t.priority} | due '
+                                    f" | {t.status} | {t.priority} | due "
                                     f"{t.due_date or 'not set'} | {t.subject}"
                                 )
                                 for t in open_tickets
@@ -8444,9 +8351,9 @@ async def daily_summary_loop() -> None:
                                 "DAILY_SUMMARY",
                                 "Email notifications",
                                 (
-                                    f'Daily summary queued for {run_date}'
-                                    f'; open tickets listed: {len(open_tickets)}'
-                                    f'; deliveries queued: {queued}'
+                                    f"Daily summary queued for {run_date}"
+                                    f"; open tickets listed: {len(open_tickets)}"
+                                    f"; deliveries queued: {queued}"
                                 ),
                             )
                     db.merge(
@@ -8507,10 +8414,8 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE customers ADD COLUMN active BOOLEAN NOT '
-                            'NULL DEFAULT TRUE'
-                        )
+                        "ALTER TABLE customers ADD COLUMN active BOOLEAN NOT "
+                        "NULL DEFAULT TRUE"
                     )
                 )
     if "users" in inspector.get_table_names():
@@ -8519,21 +8424,17 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE users ADD COLUMN must_change_password '
-                            'BOOLEAN NOT NULL DEFAULT FALSE'
-                        )
+                        "ALTER TABLE users ADD COLUMN must_change_password "
+                        "BOOLEAN NOT NULL DEFAULT FALSE"
                     )
                 )
         if "request_type_code" not in existing:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE users ADD COLUMN request_type_code '
-                            'VARCHAR(50) REFERENCES service_catalog(code_id) ON '
-                            'DELETE SET NULL'
-                        )
+                        "ALTER TABLE users ADD COLUMN request_type_code "
+                        "VARCHAR(50) REFERENCES service_catalog(code_id) ON "
+                        "DELETE SET NULL"
                     )
                 )
     if "ticket_replies" in inspector.get_table_names():
@@ -8542,10 +8443,8 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE ticket_replies ADD COLUMN is_internal '
-                            'BOOLEAN NOT NULL DEFAULT FALSE'
-                        )
+                        "ALTER TABLE ticket_replies ADD COLUMN is_internal "
+                        "BOOLEAN NOT NULL DEFAULT FALSE"
                     )
                 )
     if "tickets" in inspector.get_table_names():
@@ -8554,19 +8453,15 @@ def migrate_legacy_schema() -> None:
             if "team_id" not in existing:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE tickets ADD COLUMN team_id INTEGER '
-                            'REFERENCES teams(team_id) ON DELETE SET NULL'
-                        )
+                        "ALTER TABLE tickets ADD COLUMN team_id INTEGER "
+                        "REFERENCES teams(team_id) ON DELETE SET NULL"
                     )
                 )
             if "active" not in existing:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE tickets ADD COLUMN active BOOLEAN NOT NULL'
-                            ' DEFAULT TRUE'
-                        )
+                        "ALTER TABLE tickets ADD COLUMN active BOOLEAN NOT NULL"
+                        " DEFAULT TRUE"
                     )
                 )
             # Identifiers cannot be bound as SQL parameters. Keep every statement
@@ -8618,10 +8513,8 @@ def migrate_legacy_schema() -> None:
                 with engine.begin() as conn:
                     conn.execute(
                         text(
-                            (
-                                f'ALTER TABLE {table_name}'
-                                f' ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE'
-                            )
+                            f"ALTER TABLE {table_name}"
+                            f" ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE"
                         )
                     )
     if "plans" in inspector.get_table_names():
@@ -8630,20 +8523,16 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 conn.execute(
                     text(
-                        (
-                            'ALTER TABLE plans ADD COLUMN plan_type VARCHAR(100) '
-                            "NOT NULL DEFAULT 'Standard'"
-                        )
+                        "ALTER TABLE plans ADD COLUMN plan_type VARCHAR(100) "
+                        "NOT NULL DEFAULT 'Standard'"
                     )
                 )
                 conn.execute(
                     text(
-                        (
-                            'UPDATE plans SET plan_type = CASE LOWER(plan_name) '
-                            "WHEN 'standard' THEN 'Standard' WHEN 'premium' THEN "
-                            "'Premium' WHEN 'enterprise' THEN 'Enterprise' WHEN "
-                            "'vvip' THEN 'VVIP' ELSE 'Standard' END"
-                        )
+                        "UPDATE plans SET plan_type = CASE LOWER(plan_name) "
+                        "WHEN 'standard' THEN 'Standard' WHEN 'premium' THEN "
+                        "'Premium' WHEN 'enterprise' THEN 'Enterprise' WHEN "
+                        "'vvip' THEN 'VVIP' ELSE 'Standard' END"
                     )
                 )
     # Preserve each Agent's primary team and collapse any older multi-team links to one.
@@ -8660,14 +8549,17 @@ def migrate_legacy_schema() -> None:
                         .order_by(UserTeamMembership.team_id)
                         .limit(1)
                     )
-                db.query(UserTeamMembership).filter(
+                membership_query = db.query(UserTeamMembership).filter(
                     UserTeamMembership.user_id == agent.user_id,
-                    (
+                )
+
+                if primary_team_id is not None:
+                    membership_query = membership_query.filter(
                         UserTeamMembership.team_id != primary_team_id
-                        if primary_team_id is not None
-                        else True
-                    ),
-                ).delete(synchronize_session=False)
+                    )
+
+                membership_query.delete(synchronize_session=False)
+
                 if primary_team_id is not None:
                     agent.team_id = primary_team_id
                     exists = db.get(
@@ -8719,4 +8611,37 @@ async def shutdown() -> None:
 
 
 # Keep the original standalone HTML pages and CSS, now served on the API's origin.
+@app.get("/{page_name}", include_in_schema=False)
+def serve_frontend_page(page_name: str, request: Request) -> Response:
+    """Serve frontend pages without exposing their .html file extension.
+
+    Existing HTML files stay unchanged on disk. Requests to legacy .html URLs
+    are redirected to the matching clean URL, preserving any query string.
+    Other root-level static files continue to be served normally.
+    """
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", page_name):
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    base_dir = BASE_DIR.resolve()
+
+    if page_name.lower().endswith(".html"):
+        page_slug = page_name[:-5]
+        legacy_page = (BASE_DIR / f"{page_slug}.html").resolve()
+        if legacy_page.is_file() and legacy_page.parent == base_dir:
+            query_string = f"?{request.url.query}" if request.url.query else ""
+            return RedirectResponse(url=f"{page_slug}{query_string}", status_code=308)
+        raise HTTPException(status_code=404, detail="Page not found.")
+
+    # Keep existing root-level images and other static files accessible.
+    static_file = (BASE_DIR / page_name).resolve()
+    if static_file.is_file() and static_file.parent == base_dir:
+        return FileResponse(static_file)
+
+    html_file = (BASE_DIR / f"{page_name}.html").resolve()
+    if html_file.is_file() and html_file.parent == base_dir:
+        return FileResponse(html_file, media_type="text/html")
+
+    raise HTTPException(status_code=404, detail="Page not found.")
+
+
 app.mount("/", StaticFiles(directory=str(BASE_DIR), html=True), name="frontend")
