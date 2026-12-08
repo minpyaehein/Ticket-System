@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import binascii
 import hashlib
 import hmac
 import json
@@ -15,6 +14,7 @@ import socket
 import ssl
 import struct
 import time as _time
+
 from collections.abc import Generator
 from datetime import UTC, date, datetime, time, timedelta
 from email.message import EmailMessage
@@ -23,6 +23,8 @@ from typing import Any
 from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
+import qrcode  # type: ignore[import-untyped]
+
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
@@ -30,6 +32,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
+from qrcode.image.svg import SvgPathImage  # type: ignore[import-untyped]
 from sqlalchemy import (
     Boolean,
     Date,
@@ -96,6 +99,13 @@ LOGIN_LOCKOUT_SECONDS = 60.0
 SESSION_IDLE_TIMEOUT_SECONDS = 300
 TWO_FACTOR_PENDING_SECONDS = 300
 TWO_FACTOR_MAX_ATTEMPTS = 5
+
+# This client-side monitor complements the server-side AuthSession timeout below.
+# It treats pointer/keyboard/touch/scroll activity and API requests as activity,
+# synchronizes activity across tabs, and asks the server to revoke an idle session.
+SESSION_TIMEOUT_CLIENT_SCRIPT = (
+    "// Session timeout is handled by the single activity guard in js/app.js.\n"
+)
 
 # The one-time Admin bootstrap credential is written outside BASE_DIR because
 # BASE_DIR is served by StaticFiles. The file is removed after the Admin changes
@@ -290,6 +300,12 @@ class User(Base):
     two_factor_enabled: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
+    two_factor_verified: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    two_factor_generation: Mapped[int] = mapped_column(
+        Integer, default=0, nullable=False
+    )
     device_token_hash: Mapped[str | None] = mapped_column(String(64), index=True)
     device_registered_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(
@@ -304,6 +320,7 @@ class AuthSession(Base):
         ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
     )
     device_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    tab_id_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
@@ -584,6 +601,10 @@ class ChangePasswordBody(BaseModel):
     new_password: str = Field(min_length=10, max_length=300)
 
 
+class TwoFactorResetBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=300)
+
+
 class EmailSettingsBody(BaseModel):
     smtp_host: str = ""
     smtp_port: int = 587
@@ -683,6 +704,20 @@ def _sha256_hex(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def _request_tab_id_hash(request: Request) -> str:
+    """Return the hash of the current browser-tab identifier."""
+    tab_id = str(request.headers.get("x-gp-tab-id") or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", tab_id):
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "This browser tab is not authorized. "
+                "Please sign in again in this tab."
+            ),
+        )
+    return _sha256_hex(tab_id)
+
+
 def _totp_fernet() -> Fernet:
     # Derive a dedicated Fernet key from the persistent application secret.
     key = base64.urlsafe_b64encode(
@@ -702,7 +737,8 @@ def _decrypt_totp_secret(encrypted: str) -> str:
         raise HTTPException(
             status_code=500,
             detail=(
-                "The authenticator secret cannot be decrypted. " "Check SESSION_SECRET."
+                "The authenticator secret cannot be decrypted. "
+                "Check SESSION_SECRET."
             ),
         ) from exc
 
@@ -718,7 +754,7 @@ def _verify_totp(secret: str, code: str, at_time: float | None = None) -> bool:
     try:
         padded = secret + ("=" * ((8 - len(secret) % 8) % 8))
         key = base64.b32decode(padded, casefold=True)
-    except (ValueError, binascii.Error):
+    except (ValueError, base64.binascii.Error):
         return False
     current_counter = int((_time.time() if at_time is None else at_time) // 30)
     for offset in (-1, 0, 1):
@@ -740,6 +776,18 @@ def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
     boot_id = request.session.get("pending_boot_id")
     expires_at = request.session.get("pending_expires_at")
     device_hash = str(request.session.get("pending_device_hash") or "")
+    pending_tab_hash = str(request.session.get("pending_tab_id_hash") or "")
+    supplied_tab_hash = _request_tab_id_hash(request)
+    if not pending_tab_hash or not hmac.compare_digest(
+        pending_tab_hash, supplied_tab_hash
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "This sign-in challenge belongs to another browser tab. "
+                "Start again here."
+            ),
+        )
     mode = str(request.session.get("pending_two_factor_mode") or "")
     if (
         not user_id
@@ -758,6 +806,20 @@ def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
     if not user or not user.active:
         request.session.clear()
         raise HTTPException(status_code=401, detail="This account is no longer active.")
+    pending_generation = request.session.get("pending_2fa_generation")
+    if (
+        not isinstance(pending_generation, int)
+        or isinstance(pending_generation, bool)
+        or pending_generation != int(user.two_factor_generation or 0)
+    ):
+        request.session.clear()
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "Your authenticator enrollment was reset or changed. "
+                "Please sign in again to continue."
+            ),
+        )
     if user.device_token_hash and not hmac.compare_digest(
         user.device_token_hash, device_hash
     ):
@@ -770,6 +832,36 @@ def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
             ),
         )
     return user, device_hash, mode
+
+
+def _lock_pending_2fa_user(request: Request, db: Session, user: User) -> User:
+    """Lock and refresh the user row before 2FA setup or verification.
+
+    This prevents a concurrent reset from racing an enrollment or OTP check.
+    """
+    locked_user = db.scalar(
+        select(User)
+        .where(User.user_id == user.user_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    pending_generation = request.session.get("pending_2fa_generation")
+    if (
+        locked_user is None
+        or not locked_user.active
+        or not isinstance(pending_generation, int)
+        or isinstance(pending_generation, bool)
+        or pending_generation != int(locked_user.two_factor_generation or 0)
+    ):
+        request.session.clear()
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "Your authenticator enrollment was reset or changed. "
+                "Please sign in again to continue."
+            ),
+        )
+    return locked_user
 
 
 def _issue_authenticated_session(
@@ -798,6 +890,12 @@ def _issue_authenticated_session(
             ),
         )
 
+    tab_id_hash = str(request.session.get("pending_tab_id_hash") or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", tab_id_hash):
+        raise HTTPException(
+            status_code=401, detail="The sign-in tab expired. Please sign in again."
+        )
+
     # One active server-side session per account. A successful new login on the
     # authorized browser replaces any older session, including stale browser tabs.
     db.query(AuthSession).filter(
@@ -810,6 +908,7 @@ def _issue_authenticated_session(
             session_id_hash=_sha256_hex(raw_session_id),
             user_id=user.user_id,
             device_token_hash=device_hash,
+            tab_id_hash=tab_id_hash,
             last_activity_at=now,
             created_at=now,
         )
@@ -833,6 +932,7 @@ def _issue_authenticated_session(
         **_user_team_context(db, user),
         "must_change_password": bool(user.must_change_password),
         "two_factor_enabled": bool(user.two_factor_enabled),
+        "two_factor_verified": bool(user.two_factor_verified),
         "home": {
             "admin": "admin-dashboard",
             "agent": "agent-dashboard",
@@ -849,6 +949,20 @@ def _revoke_user_sessions(db: Session, user_id: int) -> None:
     ).update({"revoked_at": now}, synchronize_session=False)
 
 
+def _reset_user_two_factor_enrollment(db: Session, user: User) -> None:
+    """Invalidate all current and pending 2FA state for this account."""
+    locked_user = db.scalar(
+        select(User).where(User.user_id == user.user_id).with_for_update()
+    )
+    if locked_user is None:
+        raise HTTPException(status_code=404, detail="User not found.")
+    locked_user.two_factor_secret_enc = None
+    locked_user.two_factor_enabled = False
+    locked_user.two_factor_verified = False
+    locked_user.two_factor_generation = int(locked_user.two_factor_generation or 0) + 1
+    _revoke_user_sessions(db, locked_user.user_id)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
@@ -863,6 +977,16 @@ DB_SESSION_DEPENDENCY = Depends(get_db)
 
 def _require_current_server_session(request: Request, db: Session) -> int:
     """Validate and refresh the revocable server-side session record."""
+    pending_tab_hash = str(request.session.get("pending_tab_id_hash") or "")
+    if pending_tab_hash:
+        supplied_tab_hash = _request_tab_id_hash(request)
+        if not hmac.compare_digest(pending_tab_hash, supplied_tab_hash):
+            # A pending login in another tab uses the same browser cookie. Do not
+            # clear that tab's pending challenge from this tab's rejected request.
+            raise HTTPException(
+                status_code=401,
+                detail="A sign-in is in progress in another browser tab.",
+            )
     user_id = request.session.get("user_id")
     boot_id = request.session.get("boot_id")
     raw_session_id = request.session.get("auth_session_id")
@@ -873,6 +997,27 @@ def _require_current_server_session(request: Request, db: Session) -> int:
             detail="Your server session has expired. Please sign in again.",
         )
     auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
+    supplied_tab_hash = _request_tab_id_hash(request)
+    if auth_session is not None and auth_session.tab_id_hash:
+        if not hmac.compare_digest(auth_session.tab_id_hash, supplied_tab_hash):
+            # Do not clear SessionMiddleware's cookie here: it is shared across tabs,
+            # and clearing it from a duplicated tab would sign out the original tab.
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "This tab does not own the active session. "
+                    "Please sign in again."
+                ),
+            )
+    elif auth_session is not None:
+        # Revoke old sessions that predate tab isolation and require fresh sign-in.
+        if auth_session.revoked_at is None:
+            auth_session.revoked_at = datetime.utcnow()
+            db.commit()
+        raise HTTPException(
+            status_code=401,
+            detail="Your session must be renewed. Please sign in again in this tab.",
+        )
     session_user = db.get(User, int(user_id))
     if (
         not auth_session
@@ -922,6 +1067,7 @@ def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str
         )
     if user.must_change_password and request.url.path not in {
         "/api/auth/change-password",
+        "/api/auth/activity",
         "/api/auth/logout",
     }:
         raise HTTPException(
@@ -1639,6 +1785,7 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
         )
     elif resource == "users":
         item["two_factor_enabled"] = bool(row.two_factor_enabled)
+        item["two_factor_verified"] = bool(row.two_factor_verified)
         item["device_registered"] = bool(row.device_token_hash)
         team_ids = _user_team_ids(db, row) if row.role == "agent" else []
         team_rows = [db.get(Team, team_id) for team_id in team_ids]
@@ -1720,6 +1867,7 @@ def health(db: Session = DB_SESSION_DEPENDENCY) -> dict[str, str]:
 def login(
     payload: LoginBody, request: Request, db: Session = DB_SESSION_DEPENDENCY
 ) -> dict[str, Any]:
+    tab_id_hash = _request_tab_id_hash(request)
     throttle_key, throttle_state, retry_after = _load_login_throttle_state(db, request)
     if retry_after:
         raise HTTPException(
@@ -1800,9 +1948,35 @@ def login(
     request.session["pending_expires_at"] = (
         int(_time.time()) + TWO_FACTOR_PENDING_SECONDS
     )
+    # A partially inconsistent old row must never be treated as verified.
+    # Revoke its old enrollment and force a fresh QR enrollment instead.
+    if (
+        user.two_factor_enabled or user.two_factor_verified
+    ) and not (
+        user.two_factor_enabled
+        and user.two_factor_verified
+        and user.two_factor_secret_enc
+    ):
+        _reset_user_two_factor_enrollment(db, user)
+        log_action(
+            db,
+            {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
+            "TWO_FACTOR_RECOVERED",
+            "Authentication",
+            "Incomplete authenticator state was cleared; fresh enrollment required",
+            request=request,
+            entity_id=user.user_id,
+            entity_label=user.email,
+        )
     request.session["pending_device_hash"] = device_hash
+    request.session["pending_tab_id_hash"] = tab_id_hash
+    request.session["pending_2fa_generation"] = int(user.two_factor_generation or 0)
     request.session["pending_2fa_attempts"] = 0
-    if user.two_factor_enabled and user.two_factor_secret_enc:
+    if (
+        user.two_factor_enabled
+        and user.two_factor_verified
+        and user.two_factor_secret_enc
+    ):
         request.session["pending_two_factor_mode"] = "verify"
         db.commit()
         return {
@@ -1825,7 +1999,8 @@ def setup_two_factor(
     request: Request, db: Session = DB_SESSION_DEPENDENCY
 ) -> dict[str, str]:
     user, _device_hash, mode = _pending_auth_user(request, db)
-    if mode != "setup" or user.two_factor_enabled:
+    user = _lock_pending_2fa_user(request, db, user)
+    if mode != "setup" or user.two_factor_enabled or user.two_factor_verified:
         raise HTTPException(
             status_code=400,
             detail="This account is not awaiting two-factor setup.",
@@ -1840,7 +2015,20 @@ def setup_two_factor(
         f"otpauth://totp/{label}?secret={secret}&issuer={issuer}"
         "&algorithm=SHA1&digits=6&period=30"
     )
+    qr = qrcode.QRCode(
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=6,
+        border=4,
+    )
+    qr.add_data(provisioning_uri)
+    qr.make(fit=True)
+    qr_svg = qr.make_image(image_factory=SvgPathImage).to_string()
+    qr_code_data_url = (
+        "data:image/svg+xml;base64,"
+        + base64.b64encode(qr_svg).decode("ascii")
+    )
     return {
+        "qr_code_data_url": qr_code_data_url,
         "secret": secret,
         "otpauth_uri": provisioning_uri,
         "account": user.email,
@@ -1855,6 +2043,19 @@ def verify_two_factor(
     db: Session = DB_SESSION_DEPENDENCY,
 ) -> dict[str, Any]:
     user, device_hash, mode = _pending_auth_user(request, db)
+    user = _lock_pending_2fa_user(request, db, user)
+    if mode == "setup" and (user.two_factor_enabled or user.two_factor_verified):
+        request.session.clear()
+        raise HTTPException(
+            status_code=409,
+            detail="Authenticator enrollment is already complete. Sign in again.",
+        )
+    if mode == "verify" and not (user.two_factor_enabled and user.two_factor_verified):
+        request.session.clear()
+        raise HTTPException(
+            status_code=409,
+            detail="Authenticator enrollment was reset. Sign in again to set it up.",
+        )
     if not user.two_factor_secret_enc:
         raise HTTPException(
             status_code=400,
@@ -1880,6 +2081,7 @@ def verify_two_factor(
 
     if mode == "setup":
         user.two_factor_enabled = True
+        user.two_factor_verified = True
         log_action(
             db,
             {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
@@ -1894,7 +2096,10 @@ def verify_two_factor(
 
 
 @app.post("/api/auth/cancel-2fa")
-def cancel_two_factor(request: Request) -> dict[str, str]:
+def cancel_two_factor(
+    request: Request, db: Session = DB_SESSION_DEPENDENCY
+) -> dict[str, str]:
+    _pending_auth_user(request, db)
     request.session.clear()
     return {"message": "Sign-in verification cancelled."}
 
@@ -1913,7 +2118,17 @@ def me(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str, Any]:
         **_user_team_context(db, user),
         "must_change_password": bool(user.must_change_password),
         "two_factor_enabled": bool(user.two_factor_enabled),
+        "two_factor_verified": bool(user.two_factor_verified),
     }
+
+
+@app.get("/api/auth/session-timeout.js", include_in_schema=False)
+def session_timeout_script() -> Response:
+    return Response(
+        content=SESSION_TIMEOUT_CLIENT_SCRIPT,
+        media_type="application/javascript",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.post("/api/auth/activity")
@@ -1921,6 +2136,40 @@ def record_auth_activity(
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, bool]:
     return {"active": True}
+
+
+@app.post("/api/auth/idle-timeout")
+def revoke_idle_session(
+    request: Request, db: Session = DB_SESSION_DEPENDENCY
+) -> dict[str, bool]:
+    """Revoke the current server-side session when the browser idle timer expires."""
+    pending_tab_hash = str(request.session.get("pending_tab_id_hash") or "")
+    if pending_tab_hash:
+        try:
+            supplied_tab_hash = _request_tab_id_hash(request)
+        except HTTPException:
+            return {"expired": True, "isolated": True}
+        if not hmac.compare_digest(pending_tab_hash, supplied_tab_hash):
+            return {"expired": True, "isolated": True}
+
+    raw_session_id = request.session.get("auth_session_id")
+    if raw_session_id:
+        auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
+        if auth_session is not None:
+            try:
+                supplied_tab_hash = _request_tab_id_hash(request)
+            except HTTPException:
+                return {"expired": True, "isolated": True}
+            if (
+                not auth_session.tab_id_hash
+                or not hmac.compare_digest(auth_session.tab_id_hash, supplied_tab_hash)
+            ):
+                return {"expired": True, "isolated": True}
+            if auth_session.revoked_at is None:
+                auth_session.revoked_at = datetime.utcnow()
+                db.commit()
+    request.session.clear()
+    return {"expired": True}
 
 
 @app.post("/api/auth/logout")
@@ -2663,6 +2912,10 @@ def admin_reset_authorized_device(
     user = db.get(User, user_id)
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
+
+    # A device reset is not a password reset. Deliberately preserve both
+    # password_hash and must_change_password; only device registration and
+    # active sessions are reset here.
     user.device_token_hash = None
     user.device_registered_at = None
     _revoke_user_sessions(db, user.user_id)
@@ -2686,6 +2939,44 @@ def admin_reset_authorized_device(
     }
 
 
+@app.post("/api/auth/2fa/reset")
+def self_reset_two_factor(
+    payload: TwoFactorResetBody,
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, str]:
+    """Reset the signed-in user's authenticator after password confirmation."""
+    user = db.scalar(
+        select(User).where(User.user_id == int(actor["user_id"])).with_for_update()
+    )
+    if user is None or not user.active:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=401, detail="Your current password is incorrect."
+        )
+    _reset_user_two_factor_enrollment(db, user)
+    log_action(
+        db,
+        actor,
+        "TWO_FACTOR_RESET",
+        "Authentication",
+        f"User reset their own authenticator enrollment for {user.email}",
+        request=request,
+        entity_id=user.user_id,
+        entity_label=user.email,
+    )
+    db.commit()
+    request.session.clear()
+    return {
+        "message": (
+            "Your authenticator enrollment was reset. You have been signed out; "
+            "sign in again to scan a new QR code."
+        )
+    }
+
+
 @app.post("/api/users/{user_id}/reset-2fa")
 def admin_reset_two_factor(
     user_id: int,
@@ -2694,27 +2985,45 @@ def admin_reset_two_factor(
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, str]:
     admin_only(actor)
-    user = db.get(User, user_id)
+    user = db.scalar(
+        select(User).where(User.user_id == user_id).with_for_update()
+    )
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
-    user.two_factor_secret_enc = None
-    user.two_factor_enabled = False
-    _revoke_user_sessions(db, user.user_id)
+    previous_2fa_state = {
+        "two_factor_enabled": bool(user.two_factor_enabled),
+        "two_factor_verified": bool(user.two_factor_verified),
+    }
+    _reset_user_two_factor_enrollment(db, user)
     log_action(
         db,
         actor,
         "TWO_FACTOR_RESET",
         "User Management",
-        f"Admin reset authenticator enrollment for {user.email}",
+        f"Admin reset authenticator enrollment for {user.email}; "
+        "all authenticated sessions and pending 2FA challenges were invalidated",
         request=request,
         entity_id=user.user_id,
         entity_label=user.email,
+        changes={
+            "two_factor_enabled": {
+                "from": previous_2fa_state["two_factor_enabled"],
+                "to": False,
+            },
+            "two_factor_verified": {
+                "from": previous_2fa_state["two_factor_verified"],
+                "to": False,
+            },
+        },
     )
     db.commit()
+    if int(actor.get("user_id") or 0) == user.user_id:
+        request.session.clear()
     return {
         "message": (
             f"Authenticator reset for {user.email}. "
-            "The user must enroll an authenticator app at next sign-in."
+            "The next sign-in will require a new QR enrollment and six-digit "
+            "verification code."
         )
     }
 
@@ -8992,6 +9301,15 @@ _scheduled_ticket_event_task: asyncio.Task | None = None
 def migrate_legacy_schema() -> None:
     """Add fields introduced after existing installations were created."""
     inspector = inspect(engine)
+    if "auth_sessions" in inspector.get_table_names():
+        auth_session_columns = {
+            col["name"] for col in inspector.get_columns("auth_sessions")
+        }
+        if "tab_id_hash" not in auth_session_columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE auth_sessions ADD COLUMN tab_id_hash VARCHAR(64)")
+                )
     if "audit_logs" in inspector.get_table_names():
         existing = {col["name"] for col in inspector.get_columns("audit_logs")}
         additions = {
@@ -9042,6 +9360,8 @@ def migrate_legacy_schema() -> None:
         security_additions = {
             "two_factor_secret_enc": "VARCHAR(512)",  # nosec B105
             "two_factor_enabled": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "two_factor_verified": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "two_factor_generation": "INTEGER NOT NULL DEFAULT 0",
             "device_token_hash": "VARCHAR(64)",  # nosec B105
             "device_registered_at": "TIMESTAMP WITHOUT TIME ZONE",
         }
@@ -9054,6 +9374,16 @@ def migrate_legacy_schema() -> None:
             with engine.begin() as conn:
                 for name, ddl in missing_security_columns:
                     conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} {ddl}"))
+                if (
+                    "two_factor_verified" not in existing
+                    and "two_factor_enabled" in existing
+                ):
+                    conn.execute(
+                        text(
+                            "UPDATE users SET two_factor_verified = two_factor_enabled "
+                            "WHERE two_factor_enabled IS TRUE"
+                        )
+                    )
         with engine.begin() as conn:
             conn.execute(
                 text(
@@ -9263,7 +9593,10 @@ def serve_frontend_page(page_name: str, request: Request) -> Response:
 
     html_file = (BASE_DIR / f"{page_name}.html").resolve()
     if html_file.is_file() and html_file.parent == base_dir:
-        return FileResponse(html_file, media_type="text/html")
+        html_content = html_file.read_text(encoding="utf-8")
+        # The frontend app.js contains the one and only browser idle monitor.
+        # Do not inject a second session-timeout bundle into every page.
+        return Response(content=html_content, media_type="text/html")
 
     raise HTTPException(status_code=404, detail="Page not found.")
 
