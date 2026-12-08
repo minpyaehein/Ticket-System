@@ -12,13 +12,17 @@ import secrets
 import smtplib
 import socket
 import ssl
+import struct
 import time as _time
 from collections.abc import Generator
 from datetime import UTC, date, datetime, time, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
+
+from cryptography.fernet import Fernet, InvalidToken
 
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
@@ -89,6 +93,9 @@ APP_BOOT_ID = secrets.token_urlsafe(24)
 LOGIN_ATTEMPT_WINDOW_SECONDS = 60.0
 LOGIN_MAX_FAILED_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
+SESSION_IDLE_TIMEOUT_SECONDS = 300
+TWO_FACTOR_PENDING_SECONDS = 300
+TWO_FACTOR_MAX_ATTEMPTS = 5
 
 # The one-time Admin bootstrap credential is written outside BASE_DIR because
 # BASE_DIR is served by StaticFiles. The file is removed after the Admin changes
@@ -279,9 +286,27 @@ class User(Base):
     must_change_password: Mapped[bool] = mapped_column(
         Boolean, default=False, nullable=False
     )
+    two_factor_secret_enc: Mapped[str | None] = mapped_column(String(512))
+    two_factor_enabled: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
+    device_token_hash: Mapped[str | None] = mapped_column(String(64), index=True)
+    device_registered_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, default=datetime.utcnow, nullable=False
     )
+
+
+class AuthSession(Base):
+    __tablename__ = "auth_sessions"
+    session_id_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_activity_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
 
 
 class UserTeamMembership(Base):
@@ -536,6 +561,11 @@ class EmailDelivery(Base):
 class LoginBody(BaseModel):
     username: str
     password: str
+    device_token: str = Field(default="", max_length=128)
+
+
+class TwoFactorVerifyBody(BaseModel):
+    code: str = Field(pattern=r"^\d{6}$")
 
 
 class ReplyBody(BaseModel):
@@ -649,6 +679,167 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+def _sha256_hex(value: str) -> str:
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _totp_fernet() -> Fernet:
+    # Derive a dedicated Fernet key from the persistent application secret.
+    key = base64.urlsafe_b64encode(
+        hashlib.sha256(("golden-pride-totp:" + SESSION_SECRET).encode("utf-8")).digest()
+    )
+    return Fernet(key)
+
+
+def _encrypt_totp_secret(secret: str) -> str:
+    return _totp_fernet().encrypt(secret.encode("ascii")).decode("ascii")
+
+
+def _decrypt_totp_secret(encrypted: str) -> str:
+    try:
+        return _totp_fernet().decrypt(encrypted.encode("ascii")).decode("ascii")
+    except (InvalidToken, ValueError, UnicodeError) as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="The authenticator secret cannot be decrypted. Check SESSION_SECRET.",
+        ) from exc
+
+
+def _new_totp_secret() -> str:
+    return base64.b32encode(secrets.token_bytes(20)).decode("ascii").rstrip("=")
+
+
+def _verify_totp(secret: str, code: str, at_time: float | None = None) -> bool:
+    """Verify an RFC 6238 six-digit TOTP with one 30-second step of clock tolerance."""
+    if not re.fullmatch(r"\d{6}", str(code or "")):
+        return False
+    try:
+        padded = secret + ("=" * ((8 - len(secret) % 8) % 8))
+        key = base64.b32decode(padded, casefold=True)
+    except (ValueError, base64.binascii.Error):
+        return False
+    current_counter = int((_time.time() if at_time is None else at_time) // 30)
+    for offset in (-1, 0, 1):
+        message = struct.pack(">Q", current_counter + offset)
+        digest = hmac.new(key, message, hashlib.sha1).digest()
+        truncation_offset = digest[-1] & 0x0F
+        binary_code = struct.unpack(">I", digest[truncation_offset : truncation_offset + 4])[0] & 0x7FFFFFFF
+        expected = f"{binary_code % 1_000_000:06d}"
+        if hmac.compare_digest(expected, code):
+            return True
+    return False
+
+
+def _pending_auth_user(
+    request: Request, db: Session
+) -> tuple[User, str, str]:
+    user_id = request.session.get("pending_user_id")
+    boot_id = request.session.get("pending_boot_id")
+    expires_at = request.session.get("pending_expires_at")
+    device_hash = str(request.session.get("pending_device_hash") or "")
+    mode = str(request.session.get("pending_two_factor_mode") or "")
+    if (
+        not user_id
+        or boot_id != APP_BOOT_ID
+        or not isinstance(expires_at, (int, float))
+        or _time.time() >= float(expires_at)
+        or not re.fullmatch(r"[0-9a-f]{64}", device_hash)
+        or mode not in {"setup", "verify"}
+    ):
+        request.session.clear()
+        raise HTTPException(
+            status_code=401,
+            detail="Your sign-in verification has expired. Please sign in again.",
+        )
+    user = db.get(User, int(user_id))
+    if not user or not user.active:
+        request.session.clear()
+        raise HTTPException(status_code=401, detail="This account is no longer active.")
+    if user.device_token_hash and not hmac.compare_digest(
+        user.device_token_hash, device_hash
+    ):
+        request.session.clear()
+        raise HTTPException(
+            status_code=403,
+            detail="This account is registered to another device. Contact an administrator.",
+        )
+    return user, device_hash, mode
+
+
+def _issue_authenticated_session(
+    request: Request, db: Session, user: User, device_hash: str
+) -> dict[str, Any]:
+    now = datetime.utcnow()
+    # Serialize the first-device claim in PostgreSQL so two simultaneous first
+    # sign-ins cannot both claim the same account from different browsers.
+    locked_state = db.execute(
+        select(User.device_token_hash, User.active)
+        .where(User.user_id == user.user_id)
+        .with_for_update()
+    ).one_or_none()
+    if not locked_state or not locked_state.active:
+        raise HTTPException(status_code=401, detail="This account is no longer active.")
+    registered_device_hash = locked_state.device_token_hash
+    if registered_device_hash is None:
+        user.device_token_hash = device_hash
+        user.device_registered_at = now
+    elif not hmac.compare_digest(registered_device_hash, device_hash):
+        raise HTTPException(
+            status_code=403,
+            detail="This account is registered to another device. Contact an administrator.",
+        )
+
+    # One active server-side session per account. A successful new login on the
+    # authorized browser replaces any older session, including stale browser tabs.
+    db.query(AuthSession).filter(
+        AuthSession.user_id == user.user_id,
+        AuthSession.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
+    raw_session_id = secrets.token_urlsafe(32)
+    db.add(
+        AuthSession(
+            session_id_hash=_sha256_hex(raw_session_id),
+            user_id=user.user_id,
+            device_token_hash=device_hash,
+            last_activity_at=now,
+            created_at=now,
+        )
+    )
+    request.session.clear()
+    request.session["user_id"] = user.user_id
+    request.session["boot_id"] = APP_BOOT_ID
+    request.session["auth_session_id"] = raw_session_id
+    log_action(
+        db,
+        {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
+        "LOGIN",
+        "Authentication",
+        f"Signed in as {user.role} after two-factor verification",
+        request=request,
+        entity_id=user.user_id,
+        entity_label=user.email,
+    )
+    db.commit()
+    return {
+        **_user_team_context(db, user),
+        "must_change_password": bool(user.must_change_password),
+        "two_factor_enabled": bool(user.two_factor_enabled),
+        "home": {
+            "admin": "admin-dashboard",
+            "agent": "agent-dashboard",
+            "customer": "user-dashboard",
+        }[user.role],
+    }
+
+
+def _revoke_user_sessions(db: Session, user_id: int) -> None:
+    now = datetime.utcnow()
+    db.query(AuthSession).filter(
+        AuthSession.user_id == user_id,
+        AuthSession.revoked_at.is_(None),
+    ).update({"revoked_at": now}, synchronize_session=False)
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
@@ -661,21 +852,55 @@ def get_db() -> Generator[Session, None, None]:
 DB_SESSION_DEPENDENCY = Depends(get_db)
 
 
-def _require_current_server_session(request: Request) -> int:
-    """Reject browser cookies issued by a previous server process."""
+def _require_current_server_session(request: Request, db: Session) -> int:
+    """Validate and refresh the revocable server-side session record."""
     user_id = request.session.get("user_id")
     boot_id = request.session.get("boot_id")
-    if not user_id or boot_id != APP_BOOT_ID:
+    raw_session_id = request.session.get("auth_session_id")
+    if not user_id or boot_id != APP_BOOT_ID or not raw_session_id:
         request.session.clear()
         raise HTTPException(
             status_code=401,
             detail="Your server session has expired. Please sign in again.",
         )
+    auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
+    session_user = db.get(User, int(user_id))
+    if (
+        not auth_session
+        or auth_session.user_id != int(user_id)
+        or auth_session.revoked_at is not None
+        or not session_user
+        or not session_user.active
+        or not session_user.device_token_hash
+        or not hmac.compare_digest(
+            auth_session.device_token_hash, session_user.device_token_hash
+        )
+    ):
+        request.session.clear()
+        raise HTTPException(
+            status_code=401,
+            detail="Your session is no longer valid. Please sign in again.",
+        )
+    now = datetime.utcnow()
+    if (
+        auth_session.last_activity_at is None
+        or now - auth_session.last_activity_at
+        >= timedelta(seconds=SESSION_IDLE_TIMEOUT_SECONDS)
+    ):
+        auth_session.revoked_at = now
+        db.commit()
+        request.session.clear()
+        raise HTTPException(
+            status_code=401,
+            detail="You were signed out after 5 minutes of inactivity. Please sign in again.",
+        )
+    auth_session.last_activity_at = now
+    db.commit()
     return int(user_id)
 
 
 def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str, Any]:
-    user_id = _require_current_server_session(request)
+    user_id = _require_current_server_session(request, db)
     user = db.get(User, int(user_id))
     if not user or not user.active:
         request.session.clear()
@@ -938,7 +1163,7 @@ def model_values(row: Any) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for column in inspect(row).mapper.column_attrs:
         key = column.key
-        if key == "password_hash":
+        if key in {"password_hash", "two_factor_secret_enc", "device_token_hash"}:
             continue
         value = getattr(row, key)
         result[key] = value
@@ -1401,6 +1626,8 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             service_names=", ".join(service_names) if service_names else "—",
         )
     elif resource == "users":
+        item["two_factor_enabled"] = bool(row.two_factor_enabled)
+        item["device_registered"] = bool(row.device_token_hash)
         team_ids = _user_team_ids(db, row) if row.role == "agent" else []
         team_rows = [db.get(Team, team_id) for team_id in team_ids]
         team_names = [team.team_name for team in team_rows if team]
@@ -1493,8 +1720,6 @@ def login(
         )
 
     email = payload.username.strip().lower()
-    # The first Admin can sign in with the stable username "admin". This avoids
-    # depending on the demo email address, which may not be a real mailbox.
     if email == "admin":
         user = db.scalar(
             select(User)
@@ -1522,35 +1747,137 @@ def login(
         raise HTTPException(
             status_code=401, detail="The email or password is incorrect."
         )
+
+    device_token = str(payload.device_token or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", device_token):
+        raise HTTPException(
+            status_code=400,
+            detail="This browser could not identify its device. Enable local storage and try again.",
+        )
+    device_hash = _sha256_hex(device_token)
+    if user.device_token_hash and not hmac.compare_digest(
+        user.device_token_hash, device_hash
+    ):
+        log_action(
+            db,
+            None,
+            "LOGIN_BLOCKED_DEVICE",
+            "Authentication",
+            f"Blocked sign-in from an unregistered browser device for {user.email}",
+            request=request,
+            entity_id=user.user_id,
+            entity_label=user.email,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=403,
+            detail="This account is registered to another device. Ask an administrator to reset the authorized device before changing devices.",
+        )
+
     _clear_login_failures(db, throttle_key)
     request.session.clear()
-    request.session["user_id"] = user.user_id
-    request.session["boot_id"] = APP_BOOT_ID
-    log_action(
-        db,
-        {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
-        "LOGIN",
-        "Authentication",
-        f"Signed in as {user.role}",
-        request=request,
-        entity_id=user.user_id,
-        entity_label=user.email,
-    )
+    request.session["pending_user_id"] = user.user_id
+    request.session["pending_boot_id"] = APP_BOOT_ID
+    request.session["pending_expires_at"] = int(_time.time()) + TWO_FACTOR_PENDING_SECONDS
+    request.session["pending_device_hash"] = device_hash
+    request.session["pending_2fa_attempts"] = 0
+    if user.two_factor_enabled and user.two_factor_secret_enc:
+        request.session["pending_two_factor_mode"] = "verify"
+        db.commit()
+        return {
+            "requires_2fa": True,
+            "message": "Enter the current six-digit code from your authenticator app.",
+        }
+
+    # Two-factor enrollment is required before an account receives an authenticated
+    # session. Existing accounts are enrolled on their next password sign-in.
+    request.session["pending_two_factor_mode"] = "setup"
     db.commit()
     return {
-        **_user_team_context(db, user),
-        "must_change_password": bool(user.must_change_password),
-        "home": {
-            "admin": "admin-dashboard",
-            "agent": "agent-dashboard",
-            "customer": "user-dashboard",
-        }[user.role],
+        "requires_2fa_setup": True,
+        "message": "Set up an authenticator app to finish signing in.",
     }
+
+
+@app.post("/api/auth/2fa/setup")
+def setup_two_factor(
+    request: Request, db: Session = DB_SESSION_DEPENDENCY
+) -> dict[str, str]:
+    user, _device_hash, mode = _pending_auth_user(request, db)
+    if mode != "setup" or user.two_factor_enabled:
+        raise HTTPException(
+            status_code=400,
+            detail="This account is not awaiting two-factor setup.",
+        )
+    if not user.two_factor_secret_enc:
+        user.two_factor_secret_enc = _encrypt_totp_secret(_new_totp_secret())
+        db.commit()
+    secret = _decrypt_totp_secret(user.two_factor_secret_enc)
+    label = quote(f"Golden Pride:{user.email}", safe="")
+    issuer = quote("Golden Pride", safe="")
+    provisioning_uri = (
+        f"otpauth://totp/{label}?secret={secret}&issuer={issuer}"
+        "&algorithm=SHA1&digits=6&period=30"
+    )
+    return {
+        "secret": secret,
+        "otpauth_uri": provisioning_uri,
+        "account": user.email,
+        "issuer": "Golden Pride",
+    }
+
+
+@app.post("/api/auth/2fa/verify")
+def verify_two_factor(
+    payload: TwoFactorVerifyBody,
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+) -> dict[str, Any]:
+    user, device_hash, mode = _pending_auth_user(request, db)
+    if not user.two_factor_secret_enc:
+        raise HTTPException(
+            status_code=400,
+            detail="Start authenticator setup before verifying a code.",
+        )
+    secret = _decrypt_totp_secret(user.two_factor_secret_enc)
+    if not _verify_totp(secret, payload.code):
+        attempts = int(request.session.get("pending_2fa_attempts", 0)) + 1
+        request.session["pending_2fa_attempts"] = attempts
+        if attempts >= TWO_FACTOR_MAX_ATTEMPTS:
+            request.session.clear()
+            raise HTTPException(
+                status_code=429,
+                detail="Too many incorrect authenticator codes. Please sign in again.",
+            )
+        raise HTTPException(
+            status_code=401,
+            detail=f"The authenticator code is incorrect. {TWO_FACTOR_MAX_ATTEMPTS - attempts} attempt(s) remain.",
+        )
+
+    if mode == "setup":
+        user.two_factor_enabled = True
+        log_action(
+            db,
+            {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
+            "TWO_FACTOR_ENABLED",
+            "Authentication",
+            "Authenticator app two-factor authentication enabled",
+            request=request,
+            entity_id=user.user_id,
+            entity_label=user.email,
+        )
+    return _issue_authenticated_session(request, db, user, device_hash)
+
+
+@app.post("/api/auth/cancel-2fa")
+def cancel_two_factor(request: Request) -> dict[str, str]:
+    request.session.clear()
+    return {"message": "Sign-in verification cancelled."}
 
 
 @app.get("/api/auth/me")
 def me(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str, Any]:
-    user_id = _require_current_server_session(request)
+    user_id = _require_current_server_session(request, db)
     user = db.get(User, int(user_id))
     if not user or not user.active:
         request.session.clear()
@@ -1561,7 +1888,15 @@ def me(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str, Any]:
     return {
         **_user_team_context(db, user),
         "must_change_password": bool(user.must_change_password),
+        "two_factor_enabled": bool(user.two_factor_enabled),
     }
+
+
+@app.post("/api/auth/activity")
+def record_auth_activity(
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, bool]:
+    return {"active": True}
 
 
 @app.post("/api/auth/logout")
@@ -1580,6 +1915,11 @@ def logout(
         entity_id=actor.get("user_id"),
         entity_label=actor.get("email"),
     )
+    raw_session_id = request.session.get("auth_session_id")
+    if raw_session_id:
+        auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
+        if auth_session and auth_session.revoked_at is None:
+            auth_session.revoked_at = datetime.utcnow()
     db.commit()
     request.session.clear()
     return {"message": "Signed out successfully."}
@@ -2233,6 +2573,7 @@ def admin_reset_password(
     old_hash, old_flag = user.password_hash, bool(user.must_change_password)
     user.password_hash = hash_password(temp_password)
     user.must_change_password = True
+    _revoke_user_sessions(db, user.user_id)
     try:
         db.commit()
         _send_notification_email(cfg, [user.email], subject, body)
@@ -2284,6 +2625,66 @@ def admin_reset_password(
             f"Temporary password sent to {user.email}"
             f". The user must change it at next sign in."
         )
+    }
+
+
+@app.post("/api/users/{user_id}/reset-device")
+def admin_reset_authorized_device(
+    user_id: int,
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, str]:
+    admin_only(actor)
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    user.device_token_hash = None
+    user.device_registered_at = None
+    _revoke_user_sessions(db, user.user_id)
+    log_action(
+        db,
+        actor,
+        "DEVICE_RESET",
+        "User Management",
+        f"Admin reset the authorized browser device for {user.email}",
+        request=request,
+        entity_id=user.user_id,
+        entity_label=user.email,
+    )
+    db.commit()
+    return {
+        "message": f"Authorized device reset for {user.email}. Their next successful two-factor sign-in will register the new browser."
+    }
+
+
+@app.post("/api/users/{user_id}/reset-2fa")
+def admin_reset_two_factor(
+    user_id: int,
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, str]:
+    admin_only(actor)
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    user.two_factor_secret_enc = None
+    user.two_factor_enabled = False
+    _revoke_user_sessions(db, user.user_id)
+    log_action(
+        db,
+        actor,
+        "TWO_FACTOR_RESET",
+        "User Management",
+        f"Admin reset authenticator enrollment for {user.email}",
+        request=request,
+        entity_id=user.user_id,
+        entity_label=user.email,
+    )
+    db.commit()
+    return {
+        "message": f"Authenticator reset for {user.email}. The user must enroll an authenticator app at next sign-in."
     }
 
 
@@ -3467,7 +3868,7 @@ def _template_context(
         "priority": ticket.priority or "—",
         "due_date": ticket.due_date.isoformat() if ticket.due_date else "Not set",
         "ticket_url": (
-            f"{APP_BASE_URL}/user-ticket-detail?id={ticket.ticket_id}"
+            f"{APP_BASE_URL}/user-ticket-detail?{ticket.ticket_code or f'TKT-{ticket.ticket_id}'}"
             if APP_BASE_URL
             else (
                 "Configure APP_BASE_URL in the server .env to enable the customer "
@@ -4945,12 +5346,125 @@ def list_resource(
     entity: str = Query(default=""),
     from_date: str = Query(default=""),
     to_date: str = Query(default=""),
+    limit: int | None = Query(default=None, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
     db: Session = DB_SESSION_DEPENDENCY,
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
-) -> list[dict[str, Any]]:
+) -> Any:
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "read")
+
+    # Audit Log supports database-backed pagination. Keep the unpaginated list
+    # response for existing CSV export and any older clients that call this
+    # endpoint without `limit`.
+    if resource == "audit-logs":
+        audit_filters = []
+        if search.strip():
+            term = search.strip().casefold()
+            searchable_columns = (
+                AuditLog.user_name,
+                AuditLog.actor_role,
+                AuditLog.action,
+                AuditLog.module,
+                AuditLog.entity_id,
+                AuditLog.entity_label,
+                AuditLog.details,
+                AuditLog.ip_address,
+            )
+            audit_filters.append(
+                or_(
+                    *[
+                        func.lower(func.coalesce(column, "")).contains(
+                            term, autoescape=True
+                        )
+                        for column in searchable_columns
+                    ]
+                )
+            )
+        if action and action.casefold() not in {"all actions", "all"}:
+            audit_filters.append(func.lower(AuditLog.action) == action.casefold())
+        if entity and entity.casefold() not in {"all entities", "all"}:
+            entity_term = entity.strip().casefold()
+            audit_filters.append(
+                or_(
+                    func.lower(func.coalesce(AuditLog.module, "")).contains(
+                        entity_term, autoescape=True
+                    ),
+                    func.lower(func.coalesce(AuditLog.entity_label, "")).contains(
+                        entity_term, autoescape=True
+                    ),
+                    func.lower(func.coalesce(AuditLog.entity_id, "")).contains(
+                        entity_term, autoescape=True
+                    ),
+                )
+            )
+        if from_date:
+            try:
+                start = date.fromisoformat(from_date)
+            except ValueError:
+                raise HTTPException(
+                    status_code=422, detail="from_date must be YYYY-MM-DD."
+                ) from None
+            audit_filters.append(
+                AuditLog.created_at >= datetime.combine(start, time.min)
+            )
+        if to_date:
+            try:
+                end = date.fromisoformat(to_date)
+            except ValueError:
+                raise HTTPException(
+                    status_code=422, detail="to_date must be YYYY-MM-DD."
+                ) from None
+            audit_filters.append(
+                AuditLog.created_at < datetime.combine(end + timedelta(days=1), time.min)
+            )
+
+        filtered_query = select(AuditLog).where(*audit_filters)
+        ordered_query = filtered_query.order_by(
+            AuditLog.created_at.desc(), AuditLog.audit_id.desc()
+        )
+
+        if limit is not None:
+            total = int(
+                db.scalar(
+                    select(func.count(AuditLog.audit_id)).where(*audit_filters)
+                )
+                or 0
+            )
+            page_rows = db.scalars(
+                ordered_query.offset(offset).limit(limit)
+            ).all()
+            action_options = db.scalars(
+                select(AuditLog.action)
+                .where(AuditLog.action.is_not(None), AuditLog.action != "")
+                .distinct()
+                .order_by(AuditLog.action.asc())
+            ).all()
+            entity_options = db.scalars(
+                select(AuditLog.module)
+                .where(AuditLog.module.is_not(None), AuditLog.module != "")
+                .distinct()
+                .order_by(AuditLog.module.asc())
+            ).all()
+            return jsonable_encoder(
+                {
+                    "items": [
+                        serialize_row(db, "audit-logs", row) for row in page_rows
+                    ],
+                    "total": total,
+                    "limit": limit,
+                    "offset": offset,
+                    "actions": action_options,
+                    "entities": entity_options,
+                }
+            )
+
+        all_rows = db.scalars(ordered_query).all()
+        return jsonable_encoder(
+            [serialize_row(db, "audit-logs", row) for row in all_rows]
+        )
+
     model = RESOURCE_MODELS[resource]
     pk = RESOURCE_PK[resource]
     query = select(model)
@@ -6099,6 +6613,76 @@ def create_resource(
     return jsonable_encoder(response_data)
 
 
+def resolve_resource_record(db: Session, resource: str, item_ref: str) -> Any | None:
+    """Resolve legacy integer IDs and public identifiers for detail/edit URLs."""
+    model = RESOURCE_MODELS[resource]
+    pk = RESOURCE_PK[resource]
+    reference = str(item_ref or "").strip()
+
+    # Continue accepting numeric IDs for existing bookmarks and older pages.
+    if isinstance(inspect(model).columns[pk].type, Integer):
+        if reference.isdigit():
+            legacy_row = db.get(model, int(reference))
+            if legacy_row is not None:
+                return legacy_row
+
+    # Public identifiers used in the address bar instead of database IDs.
+    if resource == "assets":
+        return db.scalar(
+            select(Asset).where(func.lower(Asset.asset_tag) == reference.casefold())
+        )
+    if resource == "projects":
+        return db.scalar(
+            select(Project).where(
+                func.lower(func.trim(Project.project_code)) == reference.casefold()
+            )
+        )
+    if resource == "customers":
+        matches = db.scalars(
+            select(Customer)
+            .where(func.lower(func.trim(Customer.customer_name)) == reference.casefold())
+            .limit(2)
+        ).all()
+        if len(matches) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "More than one customer has this company name. "
+                    "Please make the company name unique before using it as a URL."
+                ),
+            )
+        return matches[0] if matches else None
+
+    # Preserve the existing public ticket-code URL behavior.
+    if resource == "tickets":
+        row = db.scalar(select(Ticket).where(Ticket.ticket_code == reference))
+        if row is None and re.fullmatch(r"TKT-\d+", reference, re.IGNORECASE):
+            row = db.get(Ticket, int(reference[4:]))
+        if row is None and re.fullmatch(r"TKT-\d{4}-\d+", reference, re.IGNORECASE):
+            uncoded_tickets = db.scalars(
+                select(Ticket).where(Ticket.ticket_code.is_(None))
+            ).all()
+            row = next(
+                (
+                    candidate
+                    for candidate in uncoded_tickets
+                    if f"TKT-{(candidate.date or date.today()).year}-{candidate.ticket_id:03d}".casefold()
+                    == reference.casefold()
+                ),
+                None,
+            )
+        return row
+
+    if isinstance(inspect(model).columns[pk].type, Integer):
+        try:
+            return db.get(model, int(reference))
+        except (TypeError, ValueError):
+            raise HTTPException(
+                status_code=422, detail="Record ID must be an integer."
+            ) from None
+    return db.get(model, reference)
+
+
 @app.get("/api/{resource}/{item_id}")
 def get_resource(
     resource: str,
@@ -6109,17 +6693,7 @@ def get_resource(
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "read")
-    model = RESOURCE_MODELS[resource]
-    pk = RESOURCE_PK[resource]
-    lookup: Any = item_id
-    if isinstance(inspect(model).columns[pk].type, Integer):
-        try:
-            lookup = int(item_id)
-        except ValueError:
-            raise HTTPException(
-                status_code=422, detail=("Record ID must be an integer.")
-            ) from None
-    row = db.get(model, lookup)
+    row = resolve_resource_record(db, resource, item_id)
     if not row or (actor["role"] != "admin" and not bool(getattr(row, "active", True))):
         raise HTTPException(status_code=404, detail="Record not found.")
     if (
@@ -6158,17 +6732,7 @@ def update_resource(
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "update")
-    model = RESOURCE_MODELS[resource]
-    pk = RESOURCE_PK[resource]
-    lookup: Any = item_id
-    if isinstance(inspect(model).columns[pk].type, Integer):
-        try:
-            lookup = int(item_id)
-        except ValueError:
-            raise HTTPException(
-                status_code=422, detail=("Record ID must be an integer.")
-            ) from None
-    row = db.get(model, lookup)
+    row = resolve_resource_record(db, resource, item_id)
     if not row or (actor["role"] != "admin" and not bool(getattr(row, "active", True))):
         raise HTTPException(status_code=404, detail="Record not found.")
     if (
@@ -8437,6 +9001,30 @@ def migrate_legacy_schema() -> None:
                         "DELETE SET NULL"
                     )
                 )
+        security_additions = {
+            "two_factor_secret_enc": "VARCHAR(512)",
+            "two_factor_enabled": "BOOLEAN NOT NULL DEFAULT FALSE",
+            "device_token_hash": "VARCHAR(64)",
+            "device_registered_at": "TIMESTAMP WITHOUT TIME ZONE",
+        }
+        missing_security_columns = [
+            (name, ddl)
+            for name, ddl in security_additions.items()
+            if name not in existing
+        ]
+        if missing_security_columns:
+            with engine.begin() as conn:
+                for name, ddl in missing_security_columns:
+                    conn.execute(
+                        text(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+                    )
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_users_device_token_hash "
+                    "ON users (device_token_hash)"
+                )
+            )
     if "ticket_replies" in inspector.get_table_names():
         existing = {col["name"] for col in inspector.get_columns("ticket_replies")}
         if "is_internal" not in existing:
