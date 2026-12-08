@@ -158,13 +158,183 @@
     'user-create-ticket.html': { resource: 'tickets', redirect: 'my-tickets.html', map: { 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'service / request type (optional)': 'service_code', 'request category': 'type', 'subject': 'subject', 'description': 'description', 'priority': 'priority', 'related asset (optional)': 'asset_id', 'attachment reference (optional)': 'attachment_reference' } },
     'ticket-detail.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'status': 'status', 'priority': 'priority', 'assigned to': 'assigned', 'due date': 'due_date' }, alwaysUpdate: true },
   };
+  function installPasswordVisibilityToggles() {
+    if (!document.getElementById('gp-password-toggle-styles')) {
+      const style = document.createElement('style');
+      style.id = 'gp-password-toggle-styles';
+      style.textContent = `
+        .gp-password-control{position:relative;display:block;width:100%;min-width:0}
+        .gp-password-control>input{box-sizing:border-box;width:100%;padding-right:46px!important}
+        .gp-password-visibility{position:absolute;right:8px;top:50%;transform:translateY(-50%);display:grid;place-items:center;width:34px;height:34px;padding:0;border:0;border-radius:8px;background:transparent;color:var(--muted,#64748b);cursor:pointer;z-index:2}
+        .gp-password-visibility:hover{background:rgba(100,116,139,.12);color:var(--text,#1e293b)}
+        .gp-password-visibility:focus-visible{outline:2px solid var(--primary,#2563eb);outline-offset:2px}
+        .gp-password-visibility svg{width:19px;height:19px;display:block;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;pointer-events:none}
+      `;
+      document.head.appendChild(style);
+    }
+
+    const eyeIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"></path><circle cx="12" cy="12" r="3"></circle></svg>';
+    const eyeOffIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 3 18 18"></path><path d="M10.6 5.1A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a16 16 0 0 1-3.1 3.8"></path><path d="M6.2 6.2C3.5 8 2 12 2 12s3.6 7 10 7c1.5 0 2.9-.4 4.1-1"></path><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"></path></svg>';
+
+    const attach = input => {
+      if (!(input instanceof HTMLInputElement) || input.type !== 'password' || input.dataset.gpPasswordToggle === '1') return;
+      if (!input.parentNode) return;
+
+      input.dataset.gpPasswordToggle = '1';
+      const wrapper = document.createElement('span');
+      wrapper.className = 'gp-password-control';
+      input.parentNode.insertBefore(wrapper, input);
+      wrapper.appendChild(input);
+
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'gp-password-visibility';
+      button.setAttribute('aria-label', 'Show password');
+      button.setAttribute('aria-pressed', 'false');
+      button.title = 'Show password';
+      button.innerHTML = eyeIcon;
+      button.addEventListener('mousedown', event => event.preventDefault());
+      button.addEventListener('click', () => {
+        const reveal = input.type === 'password';
+        input.type = reveal ? 'text' : 'password';
+        button.setAttribute('aria-pressed', String(reveal));
+        button.setAttribute('aria-label', reveal ? 'Hide password' : 'Show password');
+        button.title = reveal ? 'Hide password' : 'Show password';
+        button.innerHTML = reveal ? eyeOffIcon : eyeIcon;
+        input.focus({ preventScroll: true });
+      });
+      wrapper.appendChild(button);
+    };
+
+    document.querySelectorAll('input[type="password"]').forEach(attach);
+    if (!document.documentElement.dataset.gpPasswordToggleObserver) {
+      document.documentElement.dataset.gpPasswordToggleObserver = '1';
+      const observer = new MutationObserver(records => {
+        for (const record of records) {
+          if (record.type === 'attributes' && record.target instanceof HTMLInputElement) {
+            attach(record.target);
+          }
+          record.addedNodes.forEach(node => {
+            if (node.nodeType !== Node.ELEMENT_NODE) return;
+            if (node.matches?.('input[type="password"]')) attach(node);
+            node.querySelectorAll?.('input[type="password"]').forEach(attach);
+          });
+        }
+      });
+      observer.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ['type']
+      });
+    }
+  }
+
   let currentUser = null;
   let idleGuardTimer = null;
   let idleGuardActive = false;
   let heartbeatLastSent = 0;
   const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
   const LAST_ACTIVITY_KEY = 'gpLastUserActivityAt';
+  const TAB_ID_KEY = 'gpBrowserTabSessionId';
+  const TAB_OWNER_PREFIX = 'gpBrowserTabOwner:';
+  const TAB_CHANNEL_NAME = 'gp-browser-tab-isolation-v1';
+  const TAB_INSTANCE_ID = createSecureHexId();
+  let tabSessionId = '';
+  let tabChannel = null;
   let lastSharedActivityWrite = 0;
+
+  function createSecureHexId() {
+    const bytes = new Uint8Array(32);
+    if (!window.crypto?.getRandomValues) {
+      throw new Error('This browser cannot create a secure tab session. Update your browser.');
+    }
+    window.crypto.getRandomValues(bytes);
+    return Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+  }
+
+  function initializeTabSession() {
+    let candidate = '';
+    try { candidate = sessionStorage.getItem(TAB_ID_KEY) || ''; } catch (_) { }
+    if (!/^[0-9a-f]{64}$/.test(candidate)) candidate = createSecureHexId();
+
+    let duplicateDetected = false;
+    const ownerKey = TAB_OWNER_PREFIX + candidate;
+    try {
+      const storedOwner = JSON.parse(localStorage.getItem(ownerKey) || 'null');
+      // Treat any marker owned by another live-or-stale tab as a duplicate.
+      // A stale marker after a browser crash fails closed (fresh login) instead
+      // of allowing a copied sessionStorage identifier to reuse an old session.
+      if (storedOwner && storedOwner.instanceId !== TAB_INSTANCE_ID) {
+        duplicateDetected = true;
+      }
+    } catch (_) { }
+
+    if (typeof BroadcastChannel === 'function') {
+      try {
+        tabChannel = new BroadcastChannel(TAB_CHANNEL_NAME);
+        const probeId = createSecureHexId();
+        tabChannel.addEventListener('message', event => {
+          const message = event.data || {};
+          if (message.type === 'probe' && message.tabId === candidate &&
+            message.instanceId !== TAB_INSTANCE_ID) {
+            tabChannel?.postMessage({
+              type: 'presence', probeId: message.probeId, tabId: candidate,
+              instanceId: TAB_INSTANCE_ID
+            });
+          } else if (message.type === 'presence' && message.probeId === probeId &&
+            message.tabId === candidate && message.instanceId !== TAB_INSTANCE_ID) {
+            duplicateDetected = true;
+          }
+        });
+        tabChannel.postMessage({
+          type: 'probe', probeId, tabId: candidate, instanceId: TAB_INSTANCE_ID
+        });
+      } catch (_) { tabChannel = null; }
+    }
+
+    const settle = () => new Promise(resolve => window.setTimeout(resolve, 280));
+    return settle().then(() => {
+      if (duplicateDetected) {
+        candidate = createSecureHexId();
+        // A duplicated tab must not inherit the signed-in UI markers either.
+        ['gpRole', 'gpName', 'gpEmail', 'gpSignedIn'].forEach(key => {
+          try { sessionStorage.removeItem(key); } catch (_) { }
+        });
+      }
+      tabSessionId = candidate;
+      try {
+        sessionStorage.setItem(TAB_ID_KEY, tabSessionId);
+        localStorage.setItem(TAB_OWNER_PREFIX + tabSessionId, JSON.stringify({
+          instanceId: TAB_INSTANCE_ID, createdAt: Date.now()
+        }));
+      } catch (_) { }
+      return tabSessionId;
+    });
+  }
+
+  function getTabSessionId() {
+    if (!/^[0-9a-f]{64}$/.test(tabSessionId)) {
+      throw new Error('The browser tab session is not initialized. Reload this page.');
+    }
+    return tabSessionId;
+  }
+
+  function releaseTabOwner() {
+    try {
+      const ownerKey = TAB_OWNER_PREFIX + tabSessionId;
+      const owner = JSON.parse(localStorage.getItem(ownerKey) || 'null');
+      if (owner?.instanceId === TAB_INSTANCE_ID) localStorage.removeItem(ownerKey);
+    } catch (_) { }
+    try { tabChannel?.close(); } catch (_) { }
+    tabChannel = null;
+  }
+  window.addEventListener('pagehide', releaseTabOwner);
+  window.addEventListener('pageshow', event => {
+    if (event.persisted) {
+      initializeTabSession().catch(() => location.replace('login.html'));
+    }
+  });
   let activeFormConfig = null;
   let customerEditMode = false;
   let customerEntityMode = false;
@@ -233,6 +403,48 @@
     dialog.querySelector('[data-alert-ok]').focus();
     return dialog;
   }
+  function requestPasswordDialog(message, title = 'Confirm your password') {
+    return new Promise(resolve => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'gp-confirm-dialog gp-password-confirm-dialog';
+      dialog.innerHTML = `
+        <form class="gp-confirm-content" method="dialog">
+          <h2></h2><p></p>
+          <div class="field"><label for="gp-reset-2fa-password">Current password</label>
+            <input id="gp-reset-2fa-password" class="input" type="password" autocomplete="current-password" required maxlength="300">
+          </div>
+          <div class="gp-confirm-actions">
+            <button type="button" class="btn" data-password-cancel>Cancel</button>
+            <button type="submit" class="btn btn-primary">Reset 2FA</button>
+          </div>
+        </form>`;
+      dialog.querySelector('h2').textContent = title;
+      dialog.querySelector('p').textContent = message;
+      const form = dialog.querySelector('form');
+      const input = dialog.querySelector('input');
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        try { if (dialog.open) dialog.close(); } catch (_) { }
+        dialog.remove();
+        resolve(value);
+      };
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!input.value) { input.focus(); return; }
+        finish(input.value);
+      });
+      dialog.querySelector('[data-password-cancel]').addEventListener('click', () => finish(null));
+      dialog.addEventListener('cancel', event => { event.preventDefault(); finish(null); });
+      dialog.addEventListener('close', () => finish(null), { once: true });
+      document.body.appendChild(dialog);
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', 'open');
+      input.focus();
+    });
+  }
+
   function confirmDialog(message, title = 'Please confirm') {
     return new Promise(resolve => {
       let dialog = document.getElementById('gp-confirm-dialog');
@@ -270,7 +482,7 @@
     if (!idleGuardActive) return;
     const now = Date.now();
     if (now - lastSharedActivityWrite >= 500) {
-      try { localStorage.setItem(LAST_ACTIVITY_KEY, String(now)); } catch (_) { }
+      try { sessionStorage.setItem(LAST_ACTIVITY_KEY, String(now)); } catch (_) { }
       lastSharedActivityWrite = now;
     }
     scheduleIdleLogout();
@@ -279,18 +491,18 @@
     if (!idleGuardActive) return;
     if (idleGuardTimer) window.clearTimeout(idleGuardTimer);
     let lastActivity = 0;
-    try { lastActivity = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0); } catch (_) { }
+    try { lastActivity = Number(sessionStorage.getItem(LAST_ACTIVITY_KEY) || 0); } catch (_) { }
     if (!Number.isFinite(lastActivity) || lastActivity <= 0) lastActivity = Date.now();
     const remaining = Math.max(0, IDLE_TIMEOUT_MS - (Date.now() - lastActivity));
     idleGuardTimer = window.setTimeout(() => {
       let latestActivity = 0;
-      try { latestActivity = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0); } catch (_) { }
+      try { latestActivity = Number(sessionStorage.getItem(LAST_ACTIVITY_KEY) || 0); } catch (_) { }
       if (Number.isFinite(latestActivity) && Date.now() - latestActivity < IDLE_TIMEOUT_MS) {
         scheduleIdleLogout();
         return;
       }
       // Ask the server to revoke the session as well as clearing the browser UI.
-      fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }).catch(() => { });
+      fetch('/api/auth/idle-timeout', { method: 'POST', credentials: 'same-origin', cache: 'no-store', keepalive: true, headers: { 'X-GP-Tab-ID': getTabSessionId() } }).catch(() => { });
       forceSignOut();
     }, remaining);
   }
@@ -299,7 +511,7 @@
     idleGuardActive = true;
     heartbeatLastSent = 0;
     lastSharedActivityWrite = 0;
-    try { localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now())); } catch (_) { }
+    try { sessionStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now())); } catch (_) { }
     const registerActivity = () => {
       if (!idleGuardActive) return;
       markSharedActivity();
@@ -314,14 +526,12 @@
     ['mousemove', 'mousedown', 'click', 'keydown', 'touchstart', 'pointerdown', 'scroll', 'wheel'].forEach(type => {
       document.addEventListener(type, registerActivity, { passive: true });
     });
-    window.addEventListener('storage', event => {
-      if (event.key === LAST_ACTIVITY_KEY && idleGuardActive) scheduleIdleLogout();
-    });
     scheduleIdleLogout();
   }
   async function api(url, options = {}) {
-    if (idleGuardActive && !/\/api\/auth\/(?:activity|logout)/.test(String(url))) markSharedActivity();
-    const opts = { ...options, credentials: 'same-origin', headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) } };
+    // Do not treat automatic dashboard/notification polling as user activity.
+    // Mouse, keyboard, touch, scroll, and click events update the idle deadline.
+    const opts = { ...options, credentials: 'same-origin', headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}), 'X-GP-Tab-ID': getTabSessionId() } };
     const response = await fetch(url, { ...opts, cache: 'no-store' });
     const contentType = response.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await response.json() : await response.text();
@@ -377,11 +587,14 @@
       panel.setAttribute('aria-live', 'polite');
       panel.innerHTML = `
         <div id="two-factor-setup-info" hidden>
-          <h3>Set up your authenticator app</h3>
-          <p class="login-sub">Add this account in Google Authenticator, Microsoft Authenticator, or another compatible authenticator app. Enter this setup key in the app:</p>
-          <div class="field"><label for="two-factor-secret">Authenticator setup key</label><input class="input" id="two-factor-secret" readonly autocomplete="off"></div>
+          <h3>Scan the authenticator QR code</h3>
+          <p class="login-sub">Open Google Authenticator, Microsoft Authenticator, or another compatible TOTP app and scan this QR code to add your Golden Pride account.</p>
+          <div class="gp-2fa-qr-wrap"><img id="two-factor-qr" alt="Golden Pride authenticator setup QR code"></div>
           <p class="login-sub">Account: <strong id="two-factor-account"></strong></p>
-          <p class="login-sub">Then enter the current six-digit code from your app.</p>
+          <details class="gp-2fa-manual"><summary>Can't scan? Show manual setup key</summary>
+            <div class="field"><label for="two-factor-secret">Authenticator setup key</label><input class="input" id="two-factor-secret" readonly autocomplete="off"></div>
+          </details>
+          <p class="login-sub">After scanning, enter the current six-digit code from your authenticator app to confirm enrollment.</p>
         </div>
         <div id="two-factor-verify-info"><h3>Two-factor verification</h3><p class="login-sub">Enter the current six-digit code from your authenticator app.</p></div>
         <div class="field"><label for="two-factor-code">Authenticator code</label><input class="input" id="two-factor-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required></div>
@@ -402,7 +615,7 @@
     }
     if (!document.getElementById('gp-two-factor-styles')) {
       const style = document.createElement('style'); style.id = 'gp-two-factor-styles';
-      style.textContent = '.two-factor-panel{margin-top:18px}.two-factor-panel h3{margin:0 0 8px;font-size:17px}.two-factor-panel .login-sub{line-height:1.55}#two-factor-secret{letter-spacing:.08em;font-weight:700}[hidden]{display:none!important}';
+      style.textContent = '.two-factor-panel{margin-top:18px}.two-factor-panel h3{margin:0 0 8px;font-size:17px}.two-factor-panel .login-sub{line-height:1.55}.gp-2fa-qr-wrap{display:flex;justify-content:center;align-items:center;margin:16px auto;padding:14px;width:max-content;max-width:100%;background:#fff;border:1px solid #dce3ee;border-radius:12px}.gp-2fa-qr-wrap img{display:block;width:220px;height:220px;max-width:100%}.gp-2fa-manual{margin:12px 0}.gp-2fa-manual summary{cursor:pointer;font-weight:600;color:var(--primary,#245b9e)}#two-factor-secret{letter-spacing:.08em;font-weight:700}[hidden]{display:none!important}';
       document.head.appendChild(style);
     }
     const showError = message => { errorBox.textContent = message; errorBox.classList.add('show'); };
@@ -434,9 +647,8 @@
           codeInput.value = '';
           if (isSetup) {
             verifyInfo.hidden = true;
-            document.querySelector('#two-factor-setup-info h3').textContent = 'Set up your authenticator app';
-            document.querySelector('#two-factor-setup-info .login-sub').textContent = 'Add this account in Google Authenticator, Microsoft Authenticator, or another TOTP app. Choose manual setup and enter this key:';
             const setup = await api('/api/auth/2fa/setup', { method: 'POST' });
+            document.getElementById('two-factor-qr').src = setup.qr_code_data_url;
             document.getElementById('two-factor-secret').value = setup.secret;
             document.getElementById('two-factor-account').textContent = setup.account;
           }
@@ -511,6 +723,36 @@
     if (!document.body.dataset.logoutHandlerInstalled) {
       document.body.dataset.logoutHandlerInstalled = '1';
       document.addEventListener('click', async ev => { const el = ev.target.closest('[data-logout]'); if (!el) return; ev.preventDefault(); try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) { } clearSession(); location.href = 'login.html'; });
+    }
+    if (!document.body.dataset.selfTwoFactorResetHandlerInstalled) {
+      document.body.dataset.selfTwoFactorResetHandlerInstalled = '1';
+      document.addEventListener('click', async ev => {
+        const button = ev.target.closest('[data-reset-my-2fa]');
+        if (!button) return;
+        const confirmed = await confirmDialog(
+          'This clears your current authenticator secret, disables 2FA, revokes your sessions, and signs you out. Your next login will show a new QR code.',
+          'Reset my two-factor authentication'
+        );
+        if (!confirmed) return;
+        const currentPassword = await requestPasswordDialog(
+          'Enter your current Golden Pride password to confirm this security change.'
+        );
+        if (!currentPassword) return;
+        button.disabled = true;
+        try {
+          const result = await api('/api/auth/2fa/reset', {
+            method: 'POST',
+            body: JSON.stringify({ current_password: currentPassword })
+          });
+          toast(result.message);
+          clearSession();
+          location.replace('login.html?two-factor-reset=1');
+        } catch (error) {
+          toast(error.message, 'error');
+        } finally {
+          if (button.isConnected) button.disabled = false;
+        }
+      });
     }
     document.querySelectorAll('a[href="dashboard.html"]').forEach(a => a.setAttribute('href', homeByRole[role] || 'dashboard.html'));
     const denied = params.get('denied');
@@ -659,6 +901,33 @@
       identity.append(name, email, logout);
       if (!profile.querySelector('.avatar')) { const avatar = document.createElement('div'); avatar.className = 'avatar'; avatar.dataset.customerAvatar = ''; avatar.textContent = 'GP'; profile.appendChild(avatar); }
       profile.appendChild(identity);
+    }
+    // Existing dashboard templates already contain a sidebar profile. Add the
+    // self-service reset action to both existing and dynamically-created profiles.
+    const identity = profile.querySelector('[data-logout]')?.parentElement;
+    let reset2fa = profile.querySelector('[data-reset-my-2fa]');
+    if (!reset2fa && identity) {
+      reset2fa = document.createElement('button');
+      reset2fa.type = 'button';
+      reset2fa.className = 'logout-link gp-self-reset-2fa';
+      reset2fa.dataset.resetMy2fa = '';
+      reset2fa.textContent = 'Reset 2FA';
+      reset2fa.style.background = 'transparent';
+      reset2fa.style.border = '0';
+      reset2fa.style.padding = '0';
+      reset2fa.style.cursor = 'pointer';
+      reset2fa.style.textAlign = 'left';
+      reset2fa.style.fontFamily = 'inherit';
+      identity.insertBefore(reset2fa, profile.querySelector('[data-logout]'));
+    }
+    if (reset2fa) {
+      reset2fa.hidden = !(currentUser?.two_factor_enabled && currentUser?.two_factor_verified);
+      reset2fa.style.background = 'transparent';
+      reset2fa.style.border = '0';
+      reset2fa.style.padding = '0';
+      reset2fa.style.cursor = 'pointer';
+      reset2fa.style.textAlign = 'left';
+      reset2fa.style.fontFamily = 'inherit';
     }
   }
 
@@ -1361,7 +1630,7 @@
       if (h === 'password') return '••••••••';
       if (h === 'role') return badge(({ admin: 'Admin', agent: 'Agent', customer: 'Customer' })[String(row.role || '').toLowerCase()] || row.role);
       if (h.includes('status') || h.includes('account')) return badge(row.role === 'customer' && row.customer_active === false ? 'Deactivated' : (row.active === false ? 'Deactivated' : 'Active'));
-      if (h.includes('two-factor') || h.includes('2fa')) return badge(row.two_factor_enabled ? 'Enabled' : 'Enrollment required');
+      if (h.includes('two-factor') || h.includes('2fa')) return badge(row.two_factor_enabled && row.two_factor_verified ? 'Enabled' : 'Enrollment required');
       if (h.includes('authorized device')) return badge(row.device_registered ? 'Registered' : 'Not registered');
       if (h.includes('request type')) return esc(row.request_type_name || '—');
       if (h.includes('support team')) return esc(row.team_name || '—');
@@ -2029,12 +2298,22 @@
       });
       document.addEventListener('click', async ev => {
         const button = ev.target.closest('[data-reset-2fa]'); if (!button) return;
-        const id = button.dataset.reset2fa;
-        const confirmed = await confirmDialog('Reset this user’s authenticator enrollment? Their sessions will be revoked and they must enroll a new authenticator at next sign-in.', 'Reset two-factor authentication');
+        // data-reset-2fa contains a digit after a hyphen, so dataset.reset2fa
+        // is not the correct DOMStringMap key. Read the literal attribute.
+        const rawId = button.getAttribute('data-reset-2fa');
+        if (!rawId || !/^[1-9]\d*$/.test(rawId)) {
+          toast('Could not identify the selected user. Refresh the Users list and try again.', 'error');
+          return;
+        }
+        const id = rawId;
+        const confirmed = await confirmDialog('Clear this user’s authenticator secret and verification status? All sessions and pending setup challenges will be invalidated. Their next sign-in will show a brand-new QR code.', 'Reset two-factor authentication');
         if (!confirmed) return;
         button.disabled = true;
-        try { const result = await api(`/api/users/${encodeURIComponent(id)}/reset-2fa`, { method: 'POST' }); toast(result.message); }
-        catch (e) { toast(e.message, 'error'); }
+        try {
+          const result = await api(`/api/users/${encodeURIComponent(id)}/reset-2fa`, { method: 'POST' });
+          toast(result.message);
+          await refreshListKeepingViewport('users', id);
+        } catch (e) { toast(e.message, 'error'); }
         finally { button.disabled = false; }
       });
     }
@@ -3406,6 +3685,14 @@
   // Do not flash or briefly resurrect hard-coded prototype rows on refresh.
   document.querySelectorAll('.table-wrap table tbody').forEach(tbody => tbody.replaceChildren());
   if (file === 'user-service-catalog.html') document.querySelector('.three-col')?.replaceChildren();
-  if (file === 'login.html') initLogin();
-  else initPage();
+  installPasswordVisibilityToggles();
+  initializeTabSession()
+    .then(() => {
+      if (file === 'login.html') return initLogin();
+      return initPage();
+    })
+    .catch(error => {
+      console.error('Could not initialize this browser tab session:', error);
+      location.replace('login.html?tab-session=error');
+    });
 })();
