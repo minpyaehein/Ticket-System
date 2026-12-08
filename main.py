@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -14,7 +15,6 @@ import socket
 import ssl
 import struct
 import time as _time
-
 from collections.abc import Generator
 from datetime import UTC, date, datetime, time, timedelta
 from email.message import EmailMessage
@@ -24,7 +24,6 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import qrcode  # type: ignore[import-untyped]
-
 from cryptography.fernet import Fernet, InvalidToken
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
@@ -737,8 +736,7 @@ def _decrypt_totp_secret(encrypted: str) -> str:
         raise HTTPException(
             status_code=500,
             detail=(
-                "The authenticator secret cannot be decrypted. "
-                "Check SESSION_SECRET."
+                "The authenticator secret cannot be decrypted. " "Check SESSION_SECRET."
             ),
         ) from exc
 
@@ -754,7 +752,7 @@ def _verify_totp(secret: str, code: str, at_time: float | None = None) -> bool:
     try:
         padded = secret + ("=" * ((8 - len(secret) % 8) % 8))
         key = base64.b32decode(padded, casefold=True)
-    except (ValueError, base64.binascii.Error):
+    except (ValueError, binascii.Error):
         return False
     current_counter = int((_time.time() if at_time is None else at_time) // 30)
     for offset in (-1, 0, 1):
@@ -1005,8 +1003,7 @@ def _require_current_server_session(request: Request, db: Session) -> int:
             raise HTTPException(
                 status_code=401,
                 detail=(
-                    "This tab does not own the active session. "
-                    "Please sign in again."
+                    "This tab does not own the active session. " "Please sign in again."
                 ),
             )
     elif auth_session is not None:
@@ -1950,9 +1947,7 @@ def login(
     )
     # A partially inconsistent old row must never be treated as verified.
     # Revoke its old enrollment and force a fresh QR enrollment instead.
-    if (
-        user.two_factor_enabled or user.two_factor_verified
-    ) and not (
+    if (user.two_factor_enabled or user.two_factor_verified) and not (
         user.two_factor_enabled
         and user.two_factor_verified
         and user.two_factor_secret_enc
@@ -2023,9 +2018,8 @@ def setup_two_factor(
     qr.add_data(provisioning_uri)
     qr.make(fit=True)
     qr_svg = qr.make_image(image_factory=SvgPathImage).to_string()
-    qr_code_data_url = (
-        "data:image/svg+xml;base64,"
-        + base64.b64encode(qr_svg).decode("ascii")
+    qr_code_data_url = "data:image/svg+xml;base64," + base64.b64encode(qr_svg).decode(
+        "ascii"
     )
     return {
         "qr_code_data_url": qr_code_data_url,
@@ -2160,9 +2154,8 @@ def revoke_idle_session(
                 supplied_tab_hash = _request_tab_id_hash(request)
             except HTTPException:
                 return {"expired": True, "isolated": True}
-            if (
-                not auth_session.tab_id_hash
-                or not hmac.compare_digest(auth_session.tab_id_hash, supplied_tab_hash)
+            if not auth_session.tab_id_hash or not hmac.compare_digest(
+                auth_session.tab_id_hash, supplied_tab_hash
             ):
                 return {"expired": True, "isolated": True}
             if auth_session.revoked_at is None:
@@ -2985,9 +2978,7 @@ def admin_reset_two_factor(
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, str]:
     admin_only(actor)
-    user = db.scalar(
-        select(User).where(User.user_id == user_id).with_for_update()
-    )
+    user = db.scalar(select(User).where(User.user_id == user_id).with_for_update())
     if not user:
         raise HTTPException(status_code=404, detail="User not found.")
     previous_2fa_state = {
