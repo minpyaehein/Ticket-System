@@ -55,7 +55,22 @@
     subtree: true
   });
   const params = new URLSearchParams(location.search);
-  const idParam = params.get('id');
+  // Public record URLs use a bare identifier after the question mark, e.g.
+  // asset-detail?AST-2026-014, add-project?PRJ-2026-020, or customer-detail?Bobo.
+  // Retain ?id=<number> as a backward-compatible fallback.
+  const bareRecordParam = [...params.keys()].find(key => params.get(key) === '') || null;
+  const publicPageParam = file === 'asset-detail.html'
+    ? (params.get('asset_tag') || bareRecordParam)
+    : file === 'add-project.html'
+      ? (params.get('project_code') || bareRecordParam)
+      : file === 'customer-detail.html'
+        ? (params.get('company') || params.get('customer_name') || bareRecordParam)
+        : null;
+  const idParam = params.get('id') || publicPageParam;
+  // Ticket detail pages use the public ticket code in the URL, e.g.
+  // user-ticket-detail?TKT-202612-0002. Keep `id` as a legacy fallback.
+  const bareTicketCodeParam = [...params.keys()].find(key => /^TKT-/i.test(key) && params.get(key) === '') || null;
+  const ticketLookupParam = params.get('ticket_no') || bareTicketCodeParam || idParam;
   const scrollKey = 'gpScroll:' + location.pathname + location.search;
   if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
 
@@ -144,6 +159,12 @@
     'ticket-detail.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'status': 'status', 'priority': 'priority', 'assigned to': 'assigned', 'due date': 'due_date' }, alwaysUpdate: true },
   };
   let currentUser = null;
+  let idleGuardTimer = null;
+  let idleGuardActive = false;
+  let heartbeatLastSent = 0;
+  const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
+  const LAST_ACTIVITY_KEY = 'gpLastUserActivityAt';
+  let lastSharedActivityWrite = 0;
   let activeFormConfig = null;
   let customerEditMode = false;
   let customerEntityMode = false;
@@ -234,12 +255,78 @@
       cancel.focus();
     });
   }
+  function stopIdleGuard() {
+    idleGuardActive = false;
+    if (idleGuardTimer) window.clearTimeout(idleGuardTimer);
+    idleGuardTimer = null;
+  }
+  function forceSignOut() {
+    stopIdleGuard();
+    currentUser = null;
+    clearSession();
+    if (file !== 'login.html') location.replace('login.html?expired=1');
+  }
+  function markSharedActivity() {
+    if (!idleGuardActive) return;
+    const now = Date.now();
+    if (now - lastSharedActivityWrite >= 500) {
+      try { localStorage.setItem(LAST_ACTIVITY_KEY, String(now)); } catch (_) { }
+      lastSharedActivityWrite = now;
+    }
+    scheduleIdleLogout();
+  }
+  function scheduleIdleLogout() {
+    if (!idleGuardActive) return;
+    if (idleGuardTimer) window.clearTimeout(idleGuardTimer);
+    let lastActivity = 0;
+    try { lastActivity = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0); } catch (_) { }
+    if (!Number.isFinite(lastActivity) || lastActivity <= 0) lastActivity = Date.now();
+    const remaining = Math.max(0, IDLE_TIMEOUT_MS - (Date.now() - lastActivity));
+    idleGuardTimer = window.setTimeout(() => {
+      let latestActivity = 0;
+      try { latestActivity = Number(localStorage.getItem(LAST_ACTIVITY_KEY) || 0); } catch (_) { }
+      if (Number.isFinite(latestActivity) && Date.now() - latestActivity < IDLE_TIMEOUT_MS) {
+        scheduleIdleLogout();
+        return;
+      }
+      // Ask the server to revoke the session as well as clearing the browser UI.
+      fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin', cache: 'no-store' }).catch(() => { });
+      forceSignOut();
+    }, remaining);
+  }
+  function startIdleGuard() {
+    if (idleGuardActive) return;
+    idleGuardActive = true;
+    heartbeatLastSent = 0;
+    lastSharedActivityWrite = 0;
+    try { localStorage.setItem(LAST_ACTIVITY_KEY, String(Date.now())); } catch (_) { }
+    const registerActivity = () => {
+      if (!idleGuardActive) return;
+      markSharedActivity();
+      const now = Date.now();
+      if (now - heartbeatLastSent >= 30000) {
+        heartbeatLastSent = now;
+        api('/api/auth/activity', { method: 'POST' }).catch(error => {
+          if (error.status === 401 || error.status === 403) forceSignOut();
+        });
+      }
+    };
+    ['mousemove', 'mousedown', 'click', 'keydown', 'touchstart', 'pointerdown', 'scroll', 'wheel'].forEach(type => {
+      document.addEventListener(type, registerActivity, { passive: true });
+    });
+    window.addEventListener('storage', event => {
+      if (event.key === LAST_ACTIVITY_KEY && idleGuardActive) scheduleIdleLogout();
+    });
+    scheduleIdleLogout();
+  }
   async function api(url, options = {}) {
+    if (idleGuardActive && !/\/api\/auth\/(?:activity|logout)/.test(String(url))) markSharedActivity();
     const opts = { ...options, credentials: 'same-origin', headers: { ...(options.body ? { 'Content-Type': 'application/json' } : {}), ...(options.headers || {}) } };
     const response = await fetch(url, { ...opts, cache: 'no-store' });
     const contentType = response.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await response.json() : await response.text();
     if (!response.ok) {
+      if (response.status === 401 && idleGuardActive && !String(url).includes('/api/auth/logout')) forceSignOut();
       let detail = data && typeof data === 'object'
         ? (data.detail || data.message || `Request failed (${response.status})`)
         : '';
@@ -254,35 +341,141 @@
     }
     return data;
   }
+  function getDeviceToken() {
+    const key = 'gpAuthorizedDeviceToken';
+    let token = localStorage.getItem(key);
+    if (!/^[0-9a-f]{64}$/i.test(token || '')) {
+      const bytes = new Uint8Array(32);
+      if (!window.crypto?.getRandomValues) throw new Error('This browser cannot create a secure device token. Update your browser and try again.');
+      window.crypto.getRandomValues(bytes);
+      token = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
+      localStorage.setItem(key, token);
+    }
+    return token.toLowerCase();
+  }
   function setSession(user) {
     currentUser = user;
     sessionStorage.setItem('gpRole', user.role);
     sessionStorage.setItem('gpName', user.fullname);
     sessionStorage.setItem('gpEmail', user.email);
     sessionStorage.setItem('gpSignedIn', 'yes');
+    startIdleGuard();
   }
   function clearSession() {
+    stopIdleGuard();
     ['gpRole', 'gpName', 'gpEmail', 'gpSignedIn'].forEach(k => sessionStorage.removeItem(k));
   }
   async function initLogin() {
     const form = document.getElementById('login-form');
     if (!form) return;
+    let panel = document.getElementById('two-factor-panel');
+    if (!panel) {
+      panel = document.createElement('section');
+      panel.id = 'two-factor-panel';
+      panel.className = 'two-factor-panel';
+      panel.hidden = true;
+      panel.setAttribute('aria-live', 'polite');
+      panel.innerHTML = `
+        <div id="two-factor-setup-info" hidden>
+          <h3>Set up your authenticator app</h3>
+          <p class="login-sub">Add this account in Google Authenticator, Microsoft Authenticator, or another compatible authenticator app. Enter this setup key in the app:</p>
+          <div class="field"><label for="two-factor-secret">Authenticator setup key</label><input class="input" id="two-factor-secret" readonly autocomplete="off"></div>
+          <p class="login-sub">Account: <strong id="two-factor-account"></strong></p>
+          <p class="login-sub">Then enter the current six-digit code from your app.</p>
+        </div>
+        <div id="two-factor-verify-info"><h3>Two-factor verification</h3><p class="login-sub">Enter the current six-digit code from your authenticator app.</p></div>
+        <div class="field"><label for="two-factor-code">Authenticator code</label><input class="input" id="two-factor-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required></div>
+        <button class="btn btn-primary" id="two-factor-submit" type="button">Verify &amp; sign in →</button>
+        <button class="btn" id="two-factor-cancel" type="button" style="margin-top:10px">Back to sign in</button>`;
+      form.insertAdjacentElement('afterend', panel);
+    }
+    const setupInfo = document.getElementById('two-factor-setup-info');
+    const verifyInfo = document.getElementById('two-factor-verify-info');
+    const codeInput = document.getElementById('two-factor-code');
+    const verifyButton = document.getElementById('two-factor-submit');
+    const cancelButton = document.getElementById('two-factor-cancel');
+    let errorBox = document.getElementById('login-error');
+    if (!errorBox) {
+      errorBox = document.createElement('div');
+      errorBox.id = 'login-error'; errorBox.className = 'login-error';
+      panel.insertAdjacentElement('beforebegin', errorBox);
+    }
+    if (!document.getElementById('gp-two-factor-styles')) {
+      const style = document.createElement('style'); style.id = 'gp-two-factor-styles';
+      style.textContent = '.two-factor-panel{margin-top:18px}.two-factor-panel h3{margin:0 0 8px;font-size:17px}.two-factor-panel .login-sub{line-height:1.55}#two-factor-secret{letter-spacing:.08em;font-weight:700}[hidden]{display:none!important}';
+      document.head.appendChild(style);
+    }
+    const showError = message => { errorBox.textContent = message; errorBox.classList.add('show'); };
+    const hideError = () => errorBox.classList.remove('show');
+    const finishSignIn = user => {
+      setSession(user);
+      location.href = user.must_change_password ? 'change-password.html' : (user.home || homeByRole[user.role] || 'login.html');
+    };
+
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
-      const errorBox = document.getElementById('login-error');
-      errorBox.classList.remove('show');
+      hideError();
       const button = form.querySelector('[type="submit"]');
-      if (button) { button.disabled = true; button.textContent = 'Signing in…'; }
+      if (button) { button.disabled = true; button.textContent = 'Checking…'; }
       try {
-        const user = await api('/api/auth/login', { method: 'POST', body: JSON.stringify({ username: document.getElementById('username').value.trim(), password: document.getElementById('password').value }) });
-        setSession(user); location.href = user.must_change_password ? 'change-password.html' : user.home;
+        const result = await api('/api/auth/login', {
+          method: 'POST', body: JSON.stringify({
+            username: document.getElementById('username').value.trim(),
+            password: document.getElementById('password').value,
+            device_token: getDeviceToken()
+          })
+        });
+        if (result.requires_2fa || result.requires_2fa_setup) {
+          form.hidden = true;
+          panel.hidden = false;
+          const isSetup = Boolean(result.requires_2fa_setup);
+          setupInfo.hidden = !isSetup;
+          verifyInfo.hidden = isSetup;
+          codeInput.value = '';
+          if (isSetup) {
+            verifyInfo.hidden = true;
+            document.querySelector('#two-factor-setup-info h3').textContent = 'Set up your authenticator app';
+            document.querySelector('#two-factor-setup-info .login-sub').textContent = 'Add this account in Google Authenticator, Microsoft Authenticator, or another TOTP app. Choose manual setup and enter this key:';
+            const setup = await api('/api/auth/2fa/setup', { method: 'POST' });
+            document.getElementById('two-factor-secret').value = setup.secret;
+            document.getElementById('two-factor-account').textContent = setup.account;
+          }
+          codeInput.focus();
+        } else {
+          finishSignIn(result);
+        }
       } catch (e) {
-        errorBox.textContent = e.message || 'The username or password is incorrect.'; errorBox.classList.add('show');
-      } finally { if (button) { button.disabled = false; button.textContent = 'Sign in →'; } }
+        showError(e.message || 'The email or password is incorrect.');
+      } finally { if (button) { button.disabled = false; button.textContent = 'Continue →'; } }
     });
-    // A valid server-side session can go directly to its role dashboard.
-    try { const user = await api('/api/auth/me'); setSession(user); location.replace(user.must_change_password ? 'change-password.html' : (homeByRole[user.role] || 'login.html')); }
-    catch (_) { clearSession(); }
+
+    verifyButton.addEventListener('click', async () => {
+      hideError();
+      const code = codeInput.value.trim();
+      if (!/^[0-9]{6}$/.test(code)) { showError('Enter the six-digit code from your authenticator app.'); codeInput.focus(); return; }
+      verifyButton.disabled = true; verifyButton.textContent = 'Verifying…';
+      try {
+        const user = await api('/api/auth/2fa/verify', { method: 'POST', body: JSON.stringify({ code }) });
+        finishSignIn(user);
+      } catch (e) {
+        showError(e.message || 'The authenticator code could not be verified.');
+        codeInput.select();
+      } finally { verifyButton.disabled = false; verifyButton.textContent = 'Verify & sign in →'; }
+    });
+    codeInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); verifyButton.click(); } });
+    cancelButton.addEventListener('click', async () => {
+      try { await api('/api/auth/cancel-2fa', { method: 'POST' }); } catch (_) { }
+      panel.hidden = true; form.hidden = false; codeInput.value = '';
+      document.getElementById('password').value = '';
+      hideError();
+    });
+
+    // An already authenticated browser can go directly to its role dashboard.
+    try {
+      const user = await api('/api/auth/me');
+      setSession(user);
+      location.replace(user.must_change_password ? 'change-password.html' : (homeByRole[user.role] || 'login.html'));
+    } catch (_) { clearSession(); }
   }
   function profileAndGuard() {
     const role = currentUser.role, page = file;
@@ -443,7 +636,7 @@
           button.addEventListener('click', async () => {
             try { await api(`/api/notifications/${item.notification_id}/read`, { method: 'POST' }); } catch (_) { }
             panel.classList.remove('open');
-            if (item.ticket_id) { const target = currentUser?.role === 'customer' ? 'user-ticket-detail.html' : 'ticket-detail.html'; location.href = `${target}?id=${encodeURIComponent(item.ticket_id)}`; }
+            if (item.ticket_id) { const target = currentUser?.role === 'customer' ? 'user-ticket-detail' : 'ticket-detail'; const ticketRef = item.ticket_code || `TKT-${item.ticket_id}`; location.href = `${target}?${encodeURIComponent(ticketRef)}`; }
             else await loadNotifications();
           });
           list.appendChild(button);
@@ -1062,7 +1255,11 @@
     if (viewHref) return actionLink(viewHref, viewLabel);
     return '';
   }
-  function ticketHref(row) { return `${currentUser.role === 'customer' ? 'user-ticket-detail.html' : 'ticket-detail.html'}?id=${encodeURIComponent(row.ticket_id)}`; }
+  function ticketHref(row) { const target = currentUser.role === 'customer' ? 'user-ticket-detail' : 'ticket-detail'; const ticketRef = row.ticket_code || `TKT-${row.ticket_id}`; return `${target}?${encodeURIComponent(ticketRef)}`; }
+  function publicRecordHref(page, publicValue, legacyId) {
+    const value = String(publicValue || '').trim();
+    return value ? `${page}?${encodeURIComponent(value)}` : `${page}?id=${encodeURIComponent(legacyId)}`;
+  }
   function cellFor(resource, row, header, page) {
     const h = header.toLowerCase().replace(/\s+/g, ' ').trim();
     if (resource === 'tickets') {
@@ -1082,21 +1279,21 @@
     if (resource === 'projects') {
       if (h.includes('customer')) return esc(row.customer_name);
       if (h.includes('project code')) return esc(row.project_code || row.project_id);
-      if (h.includes('project name')) return currentUser.role === 'admin' ? actionLink(`add-project.html?id=${row.project_id}`, row.project_name, 'ticket-id') : esc(row.project_name);
+      if (h.includes('project name')) return currentUser.role === 'admin' ? actionLink(publicRecordHref('add-project.html', row.project_code, row.project_id), row.project_name, 'ticket-id') : esc(row.project_name);
       if (h.includes('manager')) return esc(row.project_manager || '—');
       if (h.includes('status')) return badge(row.status);
       if (h.includes('start date')) return fmtDate(row.start_date);
       if (h.includes('end date')) return fmtDate(row.end_date);
-      if (h.includes('action')) return rowActions('projects', row.project_id, `add-project.html?id=${row.project_id}`, null, 'View', row.active);
+      if (h.includes('action')) return rowActions('projects', row.project_id, publicRecordHref('add-project.html', row.project_code, row.project_id), null, 'View', row.active);
     }
     if (resource === 'customers') {
-      if (h.includes('company')) return actionLink(`customer-detail.html?id=${row.customer_id}`, row.customer_name, 'ticket-id');
+      if (h.includes('company')) return actionLink(publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), row.customer_name, 'ticket-id');
       if (h.includes('primary contact')) return esc(row.contact_name || '—');
       if (h === 'projects') return esc(row.projects_count ?? 0);
       if (h === 'contracts') return esc(row.contracts_count ?? 0);
       if (h.includes('tickets')) return esc(row.tickets_count ?? 0);
       if (h.includes('status')) return badge(row.active === false ? 'Deactivated' : 'Active');
-      if (h.includes('action')) return currentUser.role === 'admin' ? `${rowActions('customers', row.customer_id, `add-customer.html?id=${row.customer_id}&edit_customer=1`, `customer-detail.html?id=${row.customer_id}`, 'View', row.active)} <button type="button" class="btn btn-sm" data-toggle-customer-active="${esc(row.customer_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button>` : rowActions('customers', row.customer_id, null, `customer-detail.html?id=${row.customer_id}`, 'View');
+      if (h.includes('action')) return currentUser.role === 'admin' ? `${rowActions('customers', row.customer_id, `add-customer.html?id=${row.customer_id}&edit_customer=1`, publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), 'View', row.active)} <button type="button" class="btn btn-sm" data-toggle-customer-active="${esc(row.customer_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button>` : rowActions('customers', row.customer_id, null, publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), 'View');
     }
     if (resource === 'contacts') {
       if (h.includes('customer')) return esc(row.customer_name);
@@ -1146,7 +1343,7 @@
     if (resource === 'assets') {
       if (h === 'customers' || h === 'customer') return esc(row.customer_name || '—');
       if (h === 'project') return esc(row.project_name || '—');
-      if (h.includes('asset tag')) return currentUser?.role === 'customer' ? esc(row.asset_tag) : actionLink(`asset-detail.html?id=${row.asset_id}`, row.asset_tag, 'ticket-id');
+      if (h.includes('asset tag')) return currentUser?.role === 'customer' ? esc(row.asset_tag) : actionLink(publicRecordHref('asset-detail.html', row.asset_tag, row.asset_id), row.asset_tag, 'ticket-id');
       if (h.includes('asset name')) return esc(row.asset_name);
       if (h === 'type') return esc(row.type || '—');
       if (h.includes('status')) return badge(row.status);
@@ -1156,7 +1353,7 @@
       if (h.includes('serial')) return esc(row.serial_no || '—');
       if (h.includes('ip address')) return esc(row.ip_address || '—');
       if (h.includes('assigned to')) return esc(row.assigned_to || currentUser.fullname);
-      if (h.includes('action')) return rowActions('assets', row.asset_id, `add-asset.html?id=${row.asset_id}`, `asset-detail.html?id=${row.asset_id}`, 'View', row.active);
+      if (h.includes('action')) return rowActions('assets', row.asset_id, `add-asset.html?id=${row.asset_id}`, publicRecordHref('asset-detail.html', row.asset_tag, row.asset_id), 'View', row.active);
     }
     if (resource === 'users') {
       if (h.includes('fullname') || h === 'full name') return esc(row.fullname);
@@ -1164,9 +1361,19 @@
       if (h === 'password') return '••••••••';
       if (h === 'role') return badge(({ admin: 'Admin', agent: 'Agent', customer: 'Customer' })[String(row.role || '').toLowerCase()] || row.role);
       if (h.includes('status') || h.includes('account')) return badge(row.role === 'customer' && row.customer_active === false ? 'Deactivated' : (row.active === false ? 'Deactivated' : 'Active'));
+      if (h.includes('two-factor') || h.includes('2fa')) return badge(row.two_factor_enabled ? 'Enabled' : 'Enrollment required');
+      if (h.includes('authorized device')) return badge(row.device_registered ? 'Registered' : 'Not registered');
       if (h.includes('request type')) return esc(row.request_type_name || '—');
       if (h.includes('support team')) return esc(row.team_name || '—');
-      if (h.includes('action')) return `${rowActions('users', row.user_id, `add-user.html?id=${row.user_id}`, null)} ${row.role === 'admin' ? (Number(row.user_id) === Number(currentUser?.user_id) ? '<button type="button" class="btn btn-sm" disabled title="You cannot deactivate your own Admin account">Current account</button>' : `<button type="button" class="btn btn-sm" data-toggle-admin-active="${esc(row.user_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button>`) : row.role === 'customer' ? `${row.customer_id ? `<button type="button" class="btn btn-sm" data-toggle-customer-active="${esc(row.customer_id)}">${row.customer_active === false ? 'Activate' : 'Deactivate'}</button>` : ''} <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>` : row.role === 'agent' ? `<button type="button" class="btn btn-sm" data-toggle-agent-active="${esc(row.user_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button> <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>` : ''}`;
+      if (h.includes('action')) {
+        const securityActions = currentUser?.role === 'admin' ? ` <button type="button" class="btn btn-sm" data-reset-device="${esc(row.user_id)}">Reset device</button> <button type="button" class="btn btn-sm" data-reset-2fa="${esc(row.user_id)}">Reset 2FA</button>` : '';
+        const accountActions = row.role === 'admin'
+          ? (Number(row.user_id) === Number(currentUser?.user_id) ? '<button type="button" class="btn btn-sm" disabled title="You cannot deactivate your own Admin account">Current account</button>' : `<button type="button" class="btn btn-sm" data-toggle-admin-active="${esc(row.user_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button>`)
+          : row.role === 'customer'
+            ? `${row.customer_id ? `<button type="button" class="btn btn-sm" data-toggle-customer-active="${esc(row.customer_id)}">${row.customer_active === false ? 'Activate' : 'Deactivate'}</button>` : ''} <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>`
+            : `<button type="button" class="btn btn-sm" data-toggle-agent-active="${esc(row.user_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button> <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>`;
+        return `${rowActions('users', row.user_id, `add-user.html?id=${row.user_id}`, null)} ${accountActions}${securityActions}`;
+      }
     }
     if (resource === 'audit-logs') {
       if (h.includes('timestamp') || h === 'date') return `<span class="audit-date">${esc(row.created_at ? new Date(row.created_at).toLocaleString() : '—')}</span>`;
@@ -1810,6 +2017,26 @@
         catch (e) { toast(e.message, 'error'); }
         finally { button.disabled = false; }
       });
+      document.addEventListener('click', async ev => {
+        const button = ev.target.closest('[data-reset-device]'); if (!button) return;
+        const id = button.dataset.resetDevice;
+        const confirmed = await confirmDialog('Reset this account’s authorized browser device? The user will be signed out and must sign in with the new browser, then complete two-factor verification.', 'Reset authorized device');
+        if (!confirmed) return;
+        button.disabled = true;
+        try { const result = await api(`/api/users/${encodeURIComponent(id)}/reset-device`, { method: 'POST' }); toast(result.message); }
+        catch (e) { toast(e.message, 'error'); }
+        finally { button.disabled = false; }
+      });
+      document.addEventListener('click', async ev => {
+        const button = ev.target.closest('[data-reset-2fa]'); if (!button) return;
+        const id = button.dataset.reset2fa;
+        const confirmed = await confirmDialog('Reset this user’s authenticator enrollment? Their sessions will be revoked and they must enroll a new authenticator at next sign-in.', 'Reset two-factor authentication');
+        if (!confirmed) return;
+        button.disabled = true;
+        try { const result = await api(`/api/users/${encodeURIComponent(id)}/reset-2fa`, { method: 'POST' }); toast(result.message); }
+        catch (e) { toast(e.message, 'error'); }
+        finally { button.disabled = false; }
+      });
     }
     const resource = pageResource[file];
     if (resource && !['audit-log.html', 'dashboard.html', 'admin-dashboard.html', 'agent-dashboard.html', 'user-dashboard.html'].includes(file)) installRegisterFilters(resource);
@@ -1900,7 +2127,7 @@
         } else {
           toast(shouldUpdate ? 'Record updated successfully.' : 'Record created successfully.');
           if (file === 'add-user.html') location.href = 'users.html';
-          else if (file === 'add-ticket.html' && shouldUpdate) location.href = `ticket-detail.html?id=${encodeURIComponent(id)}`;
+          else if (file === 'add-ticket.html' && shouldUpdate) location.href = `ticket-detail?${encodeURIComponent(result?.ticket_code || `TKT-${id}`)}`;
           else if (file === 'add-ticket.html' && Number(result?.consolidated_ticket_count || 0) > 0) location.href = `tickets.html?consolidated=${Number(result.consolidated_ticket_count)}`;
           else location.href = cfg.redirect;
         }
@@ -1925,14 +2152,14 @@
   }
   async function handleTicketDetail() {
     const form = getMainForm();
-    if (!idParam) {
-      const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Open a ticket using View from the ticket register so the ticket ID is included.';
+    if (!ticketLookupParam) {
+      const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Open a ticket using View from the ticket register so its ticket number is included.';
       document.querySelector('.breadcrumb')?.after(notice);
       if (form) form.querySelectorAll('button[type="submit"]').forEach(b => b.disabled = true);
       return;
     }
     try {
-      const ticket = await api(`/api/tickets/${encodeURIComponent(idParam)}`);
+      const ticket = await api(`/api/tickets/${encodeURIComponent(ticketLookupParam)}`);
       document.querySelectorAll('.breadcrumb').forEach(b => { if (b.textContent.toLowerCase().includes('ticket')) b.innerHTML = `<a href="tickets.html">Tickets</a> / ${esc(ticket.ticket_code)}`; });
       const h1 = document.querySelector('main h1'); if (h1) h1.textContent = `Ticket ${ticket.ticket_code}`;
       const editLink = [...document.querySelectorAll('a')].find(a => /edit ticket/i.test(a.textContent));
@@ -2019,7 +2246,7 @@
               else if (assignedSelect && assignedSelect.value === String(assignedSelect.dataset.initialUiValue ?? assignedSelect.value)) delete payload.assigned;
             }
             await api(`/api/tickets/${ticket.ticket_id}`, { method: 'PUT', body: JSON.stringify(payload) });
-            toast(isAgent ? 'Ticket status updated.' : 'Ticket updated.'); location.href = `ticket-detail.html?id=${ticket.ticket_id}`;
+            toast(isAgent ? 'Ticket status updated.' : 'Ticket updated.'); location.href = `ticket-detail?${encodeURIComponent(ticket.ticket_code || `TKT-${ticket.ticket_id}`)}`;
           } catch (e) { toast(e.message, 'error'); }
           finally { form.dataset.gpSubmitting = '0'; if (save && save.isConnected) { save.disabled = false; save.textContent = oldText; } }
         });
@@ -2042,7 +2269,7 @@
     if (serviceName) { const serviceSelect = [...form.querySelectorAll('.field')].find(f => ['service', 'service / request type'].includes(labelForField(f)))?.querySelector('select'); if (serviceSelect) { const option = [...serviceSelect.options].find(o => o.value === serviceName || o.textContent === serviceName); if (option) { serviceSelect.value = option.value; serviceSelect.dispatchEvent(new Event('change', { bubbles: true })); } } }
   }
   async function handleStaffTicketConversation() {
-    const id = idParam; if (!id) return;
+    const id = ticketLookupParam; if (!id) return;
     try {
       const ticket = await api(`/api/tickets/${encodeURIComponent(id)}`);
       const activity = [...document.querySelectorAll('section.card')].find(s => /activity|comments/i.test(s.textContent));
@@ -2073,8 +2300,8 @@
   }
 
   async function handleTicketConversation() {
-    const id = idParam;
-    if (!id) { const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Please open this ticket from My Tickets so its ID is included.'; document.querySelector('.breadcrumb')?.after(notice); return; }
+    const id = ticketLookupParam;
+    if (!id) { const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Please open this ticket from My Tickets so its ticket number is included.'; document.querySelector('.breadcrumb')?.after(notice); return; }
     try {
       const ticket = await api(`/api/tickets/${encodeURIComponent(id)}`);
       const assignedSummary = [...document.querySelectorAll('.item')].find(item => /assigned (team|to)/i.test(item.textContent));
@@ -2243,7 +2470,7 @@
     renderRelated('projects', projects, 'project_name', row => row.status || row.project_code || '', row => 'projects.html');
     renderRelated('contracts', contracts, 'contract_name', row => `${row.contract_code || 'Contract'} · ${row.status || '—'}`, row => 'contracts.html');
     renderRelated('assets', assets, 'asset_name', row => `${row.asset_tag || 'Asset'} · ${row.status || '—'}`, row => 'assets.html');
-    renderRelated('tickets', tickets, 'subject', row => `${row.ticket_code || 'Ticket'} · ${row.status || '—'}`, row => `ticket-detail.html?id=${encodeURIComponent(row.ticket_id)}`);
+    renderRelated('tickets', tickets, 'subject', row => `${row.ticket_code || 'Ticket'} · ${row.status || '—'}`, row => `ticket-detail?${encodeURIComponent(row.ticket_code || `TKT-${row.ticket_id}`)}`);
     const updated = document.querySelector('[data-customer-last-updated]');
     if (updated) updated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
   }
@@ -2814,7 +3041,7 @@
 
   async function handleAuditPage() {
     if (file !== 'audit-log.html') return;
-    const rows = loadedRows['audit-logs'] || await loadList('audit-logs') || [];
+
     const table = chooseTable('audit-logs');
     const search = document.getElementById('audit-search');
     const action = document.getElementById('audit-action');
@@ -2824,73 +3051,190 @@
     const form = document.getElementById('audit-filter-form');
     const pageSize = 10;
     let auditPage = 1;
+    let totalRecords = 0;
+    let requestSequence = 0;
     const auditFoot = document.querySelector('#audit-count')?.closest('.table-foot');
     const auditButtons = auditFoot?.querySelector('.pagination');
-    if (auditButtons) { auditButtons.classList.remove('pagination'); auditButtons.classList.add('gp-ticket-page-buttons'); }
-    const drawAuditPagination = (total) => {
+    if (auditButtons) {
+      auditButtons.classList.remove('pagination');
+      auditButtons.classList.add('gp-ticket-page-buttons');
+    }
+
+    const getFilters = () => ({
+      search: (search?.value || '').trim(),
+      action: action?.value || '',
+      entity: entity?.value || '',
+      from_date: from?.value || '',
+      to_date: to?.value || ''
+    });
+    const buildAuditQuery = (filters, includePagination = false) => {
+      const params = new URLSearchParams();
+      Object.entries(filters).forEach(([key, value]) => {
+        if (value) params.set(key, value);
+      });
+      if (includePagination) {
+        params.set('limit', String(pageSize));
+        params.set('offset', String((auditPage - 1) * pageSize));
+      }
+      return params.toString();
+    };
+
+    const addOptions = (select, values) => {
+      if (!select || !Array.isArray(values)) return;
+      const selectedValue = select.value;
+      values.forEach(value => {
+        const text = String(value || '').trim();
+        if (!text || [...select.options].some(option => option.value === text)) return;
+        const option = document.createElement('option');
+        option.value = text;
+        option.textContent = text;
+        select.appendChild(option);
+      });
+      if ([...select.options].some(option => option.value === selectedValue)) {
+        select.value = selectedValue;
+      }
+    };
+
+    const drawAuditPagination = total => {
       if (!auditButtons) return;
       const pages = Math.max(1, Math.ceil(total / pageSize));
-      auditPage = Math.min(auditPage, pages);
+      auditPage = Math.max(1, Math.min(auditPage, pages));
       auditButtons.replaceChildren();
+
       const add = (label, target, isCurrent = false, disabled = false) => {
-        const btn = document.createElement('button'); btn.type = 'button'; btn.className = 'gp-ticket-page-btn'; btn.textContent = label;
-        if (isCurrent) { btn.classList.add('is-current'); btn.setAttribute('aria-current', 'page'); }
-        btn.disabled = disabled; btn.addEventListener('click', () => { if (target !== auditPage && target >= 1 && target <= pages) { auditPage = target; apply(); } });
-        auditButtons.appendChild(btn);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'gp-ticket-page-btn';
+        button.textContent = label;
+        if (isCurrent) {
+          button.classList.add('is-current');
+          button.setAttribute('aria-current', 'page');
+        }
+        button.disabled = disabled;
+        if (/^\d+$/.test(label)) button.setAttribute('aria-label', `Page ${label}`);
+        button.addEventListener('click', () => {
+          if (target < 1 || target > pages || target === auditPage) return;
+          auditPage = target;
+          fetchAuditPage();
+        });
+        auditButtons.appendChild(button);
       };
+
       add('Previous', auditPage - 1, false, auditPage <= 1);
-      let shown = pages <= 7 ? Array.from({ length: pages }, (_, i) => i + 1) : [1, ...Array.from({ length: Math.min(3, pages - 2) }, (_, i) => Math.max(2, Math.min(pages - 1, auditPage - 1)) + i).filter(p => p < pages), pages];
-      shown = [...new Set(shown)].sort((a, b) => a - b);
-      let prior = 0;
-      shown.forEach(page => { if (prior && page - prior > 1) { const dots = document.createElement('span'); dots.className = 'gp-ticket-page-dots'; dots.textContent = '…'; auditButtons.appendChild(dots); } add(String(page), page, page === auditPage); prior = page; });
+      let visiblePages;
+      if (pages <= 7) {
+        visiblePages = Array.from({ length: pages }, (_, index) => index + 1);
+      } else {
+        let firstMiddle = Math.max(2, auditPage - 1);
+        let lastMiddle = Math.min(pages - 1, auditPage + 1);
+        if (auditPage <= 3) { firstMiddle = 2; lastMiddle = 4; }
+        if (auditPage >= pages - 2) { firstMiddle = pages - 3; lastMiddle = pages - 1; }
+        visiblePages = [1];
+        if (firstMiddle > 2) visiblePages.push('…');
+        for (let page = firstMiddle; page <= lastMiddle; page += 1) visiblePages.push(page);
+        if (lastMiddle < pages - 1) visiblePages.push('…');
+        visiblePages.push(pages);
+      }
+      visiblePages.forEach(page => {
+        if (page === '…') {
+          const dots = document.createElement('span');
+          dots.className = 'gp-ticket-page-dots';
+          dots.textContent = '…';
+          dots.setAttribute('aria-hidden', 'true');
+          auditButtons.appendChild(dots);
+        } else {
+          add(String(page), page, page === auditPage);
+        }
+      });
       add('Next', auditPage + 1, false, auditPage >= pages);
     };
-    if (action) {
-      const selected = action.value;
-      [...new Set(rows.map(r => r.action).filter(Boolean))].sort().forEach(value => { if (![...action.options].some(o => o.value === value)) { const opt = document.createElement('option'); opt.value = value; opt.textContent = value; action.appendChild(opt); } });
-      action.value = selected;
+
+    async function fetchAuditPage() {
+      const requestId = ++requestSequence;
+      const filters = getFilters();
+      const query = buildAuditQuery(filters, true);
+      const count = document.getElementById('audit-count');
+      try {
+        const result = await api(`/api/audit-logs?${query}`);
+        if (requestId !== requestSequence) return;
+        const pageRows = Array.isArray(result?.items) ? result.items : [];
+        totalRecords = Number(result?.total) || 0;
+        const pageCount = Math.max(1, Math.ceil(totalRecords / pageSize));
+        if (auditPage > pageCount) {
+          auditPage = pageCount;
+          return fetchAuditPage();
+        }
+
+        addOptions(action, result?.actions);
+        addOptions(entity, result?.entities);
+        loadedRows['audit-logs'] = pageRows;
+        if (table) renderTable('audit-logs', pageRows, table, file);
+
+        const start = totalRecords ? ((auditPage - 1) * pageSize) + 1 : 0;
+        const end = Math.min((auditPage - 1) * pageSize + pageRows.length, totalRecords);
+        if (count) {
+          count.textContent = `Showing ${start}–${end} of ${totalRecords} matching audit records`;
+        }
+        drawAuditPagination(totalRecords);
+      } catch (error) {
+        if (requestId !== requestSequence) return;
+        if (count) count.textContent = 'Unable to load audit records.';
+        if (table) renderTable('audit-logs', [], table, file);
+        if (auditButtons) auditButtons.replaceChildren();
+        toast(error.message || 'Unable to load audit records.', 'error');
+      }
     }
-    if (entity) {
-      const selected = entity.value;
-      [...new Set(rows.map(r => r.module).filter(Boolean))].sort().forEach(value => { if (![...entity.options].some(o => o.value === value)) { const opt = document.createElement('option'); opt.value = value; opt.textContent = value; entity.appendChild(opt); } });
-      entity.value = selected;
-    }
-    const apply = () => {
-      const q = (search?.value || '').trim().toLowerCase(), a = (action?.value || '').toLowerCase(), e = (entity?.value || '').toLowerCase(), f = from?.value || '', t = to?.value || '';
-      const filtered = rows.filter(r => {
-        const blob = [r.user_name, r.actor_role, r.action, r.module, r.entity_id, r.entity_label, r.details, r.ip_address].join(' ').toLowerCase();
-        const day = String(r.created_at || '').slice(0, 10);
-        return (!q || blob.includes(q)) && (!a || String(r.action || '').toLowerCase() === a) && (!e || String(r.module || '').toLowerCase() === e) && (!f || day >= f) && (!t || day <= t);
-      });
-      const pages = Math.max(1, Math.ceil(filtered.length / pageSize));
-      auditPage = Math.min(auditPage, pages);
-      const start = (auditPage - 1) * pageSize;
-      if (table) renderTable('audit-logs', filtered.slice(start, start + pageSize), table, file);
-      const count = document.getElementById('audit-count'); if (count) count.textContent = `Showing ${filtered.length ? start + 1 : 0}–${Math.min(start + pageSize, filtered.length)} of ${filtered.length} matching audit records`;
-      drawAuditPagination(filtered.length);
-    };
-    const auditApplyButton = form?.querySelector('button[type="submit"]');
-    auditApplyButton?.addEventListener('click', ev => { ev.preventDefault(); auditPage = 1; apply(); });
-    form?.addEventListener('submit', ev => { ev.preventDefault(); auditPage = 1; apply(); });
-    // Search the already-loaded audit records on every keystroke; other filters
-    // may still be combined with Search and applied through the existing form.
-    search?.addEventListener('input', () => { auditPage = 1; apply(); });
-    document.getElementById('audit-clear')?.addEventListener('click', () => { form?.reset(); auditPage = 1; apply(); });
-    document.getElementById('audit-export')?.addEventListener('click', () => exportCsv('audit-logs', rows));
+
+    form?.addEventListener('submit', event => {
+      event.preventDefault();
+      auditPage = 1;
+      fetchAuditPage();
+    });
+    search?.addEventListener('input', () => {
+      auditPage = 1;
+      fetchAuditPage();
+    });
+    document.getElementById('audit-clear')?.addEventListener('click', () => {
+      form?.reset();
+      auditPage = 1;
+      fetchAuditPage();
+    });
+    document.getElementById('audit-export')?.addEventListener('click', async () => {
+      const query = buildAuditQuery(getFilters(), false);
+      try {
+        const exportRows = await api(`/api/audit-logs${query ? `?${query}` : ''}`);
+        exportCsv('audit-logs', Array.isArray(exportRows) ? exportRows : []);
+      } catch (error) {
+        toast(error.message || 'Unable to export audit records.', 'error');
+      }
+    });
+
     if (!document.body.dataset.auditDetailHandler) {
       document.body.dataset.auditDetailHandler = '1';
-      document.body.addEventListener('click', async ev => {
-        const button = ev.target.closest('[data-audit-view]'); if (!button) return;
-        ev.preventDefault(); ev.stopPropagation(); button.disabled = true;
+      document.body.addEventListener('click', async event => {
+        const button = event.target.closest('[data-audit-view]');
+        if (!button) return;
+        event.preventDefault();
+        event.stopPropagation();
+        button.disabled = true;
         try {
-          let item = (loadedRows['audit-logs'] || []).find(r => String(r.audit_id) === String(button.dataset.auditView));
-          if (!item || !item.changes) item = await api(`/api/audit-logs/${encodeURIComponent(button.dataset.auditView)}`);
-          if (item) showAuditDetails(item); else toast('Audit record could not be found. Refresh the page and try again.', 'error');
-        } catch (e) { toast(e.message || 'Unable to load audit detail.', 'error'); }
-        finally { button.disabled = false; }
+          let item = (loadedRows['audit-logs'] || []).find(
+            row => String(row.audit_id) === String(button.dataset.auditView)
+          );
+          if (!item || !item.changes) {
+            item = await api(`/api/audit-logs/${encodeURIComponent(button.dataset.auditView)}`);
+          }
+          if (item) showAuditDetails(item);
+          else toast('Audit record could not be found. Refresh the page and try again.', 'error');
+        } catch (error) {
+          toast(error.message || 'Unable to load audit detail.', 'error');
+        } finally {
+          button.disabled = false;
+        }
       });
     }
-    apply();
+
+    await fetchAuditPage();
   }
 
   function setupCustomerEntityMode(isEdit) {
@@ -3037,7 +3381,7 @@
     }
     if (file === 'change-password.html') await handleChangePassword();
     if (file === 'add-role.html') await handleRoleForm();
-    if (pageResource[file]) await loadList(pageResource[file]);
+    if (pageResource[file] && file !== 'audit-log.html') await loadList(pageResource[file]);
     if (file === 'audit-log.html') await handleAuditPage();
     if (['dashboard.html', 'admin-dashboard.html', 'agent-dashboard.html', 'user-dashboard.html'].includes(file)) {
       await refreshDashboard();
