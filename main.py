@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -23,7 +24,6 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from cryptography.fernet import Fernet, InvalidToken
-
 from dotenv import load_dotenv
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.encoders import jsonable_encoder
@@ -701,7 +701,9 @@ def _decrypt_totp_secret(encrypted: str) -> str:
     except (InvalidToken, ValueError, UnicodeError) as exc:
         raise HTTPException(
             status_code=500,
-            detail="The authenticator secret cannot be decrypted. Check SESSION_SECRET.",
+            detail=(
+                "The authenticator secret cannot be decrypted. " "Check SESSION_SECRET."
+            ),
         ) from exc
 
 
@@ -716,23 +718,24 @@ def _verify_totp(secret: str, code: str, at_time: float | None = None) -> bool:
     try:
         padded = secret + ("=" * ((8 - len(secret) % 8) % 8))
         key = base64.b32decode(padded, casefold=True)
-    except (ValueError, base64.binascii.Error):
+    except (ValueError, binascii.Error):
         return False
     current_counter = int((_time.time() if at_time is None else at_time) // 30)
     for offset in (-1, 0, 1):
         message = struct.pack(">Q", current_counter + offset)
         digest = hmac.new(key, message, hashlib.sha1).digest()
         truncation_offset = digest[-1] & 0x0F
-        binary_code = struct.unpack(">I", digest[truncation_offset : truncation_offset + 4])[0] & 0x7FFFFFFF
+        binary_code = (
+            struct.unpack(">I", digest[truncation_offset : truncation_offset + 4])[0]
+            & 0x7FFFFFFF
+        )
         expected = f"{binary_code % 1_000_000:06d}"
         if hmac.compare_digest(expected, code):
             return True
     return False
 
 
-def _pending_auth_user(
-    request: Request, db: Session
-) -> tuple[User, str, str]:
+def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
     user_id = request.session.get("pending_user_id")
     boot_id = request.session.get("pending_boot_id")
     expires_at = request.session.get("pending_expires_at")
@@ -761,7 +764,10 @@ def _pending_auth_user(
         request.session.clear()
         raise HTTPException(
             status_code=403,
-            detail="This account is registered to another device. Contact an administrator.",
+            detail=(
+                "This account is registered to another device. "
+                "Contact an administrator."
+            ),
         )
     return user, device_hash, mode
 
@@ -786,7 +792,10 @@ def _issue_authenticated_session(
     elif not hmac.compare_digest(registered_device_hash, device_hash):
         raise HTTPException(
             status_code=403,
-            detail="This account is registered to another device. Contact an administrator.",
+            detail=(
+                "This account is registered to another device. "
+                "Contact an administrator."
+            ),
         )
 
     # One active server-side session per account. A successful new login on the
@@ -892,7 +901,10 @@ def _require_current_server_session(request: Request, db: Session) -> int:
         request.session.clear()
         raise HTTPException(
             status_code=401,
-            detail="You were signed out after 5 minutes of inactivity. Please sign in again.",
+            detail=(
+                "You were signed out after 5 minutes of inactivity. "
+                "Please sign in again."
+            ),
         )
     auth_session.last_activity_at = now
     db.commit()
@@ -1752,7 +1764,10 @@ def login(
     if not re.fullmatch(r"[0-9a-f]{64}", device_token):
         raise HTTPException(
             status_code=400,
-            detail="This browser could not identify its device. Enable local storage and try again.",
+            detail=(
+                "This browser could not identify its device. "
+                "Enable local storage and try again."
+            ),
         )
     device_hash = _sha256_hex(device_token)
     if user.device_token_hash and not hmac.compare_digest(
@@ -1771,14 +1786,20 @@ def login(
         db.commit()
         raise HTTPException(
             status_code=403,
-            detail="This account is registered to another device. Ask an administrator to reset the authorized device before changing devices.",
+            detail=(
+                "This account is registered to another device. "
+                "Ask an administrator to reset the authorized device "
+                "before changing devices."
+            ),
         )
 
     _clear_login_failures(db, throttle_key)
     request.session.clear()
     request.session["pending_user_id"] = user.user_id
     request.session["pending_boot_id"] = APP_BOOT_ID
-    request.session["pending_expires_at"] = int(_time.time()) + TWO_FACTOR_PENDING_SECONDS
+    request.session["pending_expires_at"] = (
+        int(_time.time()) + TWO_FACTOR_PENDING_SECONDS
+    )
     request.session["pending_device_hash"] = device_hash
     request.session["pending_2fa_attempts"] = 0
     if user.two_factor_enabled and user.two_factor_secret_enc:
@@ -1851,7 +1872,10 @@ def verify_two_factor(
             )
         raise HTTPException(
             status_code=401,
-            detail=f"The authenticator code is incorrect. {TWO_FACTOR_MAX_ATTEMPTS - attempts} attempt(s) remain.",
+            detail=(
+                "The authenticator code is incorrect. "
+                f"{TWO_FACTOR_MAX_ATTEMPTS - attempts} attempt(s) remain."
+            ),
         )
 
     if mode == "setup":
@@ -2654,7 +2678,11 @@ def admin_reset_authorized_device(
     )
     db.commit()
     return {
-        "message": f"Authorized device reset for {user.email}. Their next successful two-factor sign-in will register the new browser."
+        "message": (
+            f"Authorized device reset for {user.email}. "
+            "Their next successful two-factor sign-in will register "
+            "the new browser."
+        )
     }
 
 
@@ -2684,7 +2712,10 @@ def admin_reset_two_factor(
     )
     db.commit()
     return {
-        "message": f"Authenticator reset for {user.email}. The user must enroll an authenticator app at next sign-in."
+        "message": (
+            f"Authenticator reset for {user.email}. "
+            "The user must enroll an authenticator app at next sign-in."
+        )
     }
 
 
@@ -3868,7 +3899,10 @@ def _template_context(
         "priority": ticket.priority or "—",
         "due_date": ticket.due_date.isoformat() if ticket.due_date else "Not set",
         "ticket_url": (
-            f"{APP_BASE_URL}/user-ticket-detail?{ticket.ticket_code or f'TKT-{ticket.ticket_id}'}"
+            (
+                f"{APP_BASE_URL}/user-ticket-detail?"
+                f"{ticket.ticket_code or f'TKT-{ticket.ticket_id}'}"
+            )
             if APP_BASE_URL
             else (
                 "Configure APP_BASE_URL in the server .env to enable the customer "
@@ -5417,7 +5451,8 @@ def list_resource(
                     status_code=422, detail="to_date must be YYYY-MM-DD."
                 ) from None
             audit_filters.append(
-                AuditLog.created_at < datetime.combine(end + timedelta(days=1), time.min)
+                AuditLog.created_at
+                < datetime.combine(end + timedelta(days=1), time.min)
             )
 
         filtered_query = select(AuditLog).where(*audit_filters)
@@ -5427,14 +5462,10 @@ def list_resource(
 
         if limit is not None:
             total = int(
-                db.scalar(
-                    select(func.count(AuditLog.audit_id)).where(*audit_filters)
-                )
+                db.scalar(select(func.count(AuditLog.audit_id)).where(*audit_filters))
                 or 0
             )
-            page_rows = db.scalars(
-                ordered_query.offset(offset).limit(limit)
-            ).all()
+            page_rows = db.scalars(ordered_query.offset(offset).limit(limit)).all()
             action_options = db.scalars(
                 select(AuditLog.action)
                 .where(AuditLog.action.is_not(None), AuditLog.action != "")
@@ -6640,7 +6671,9 @@ def resolve_resource_record(db: Session, resource: str, item_ref: str) -> Any | 
     if resource == "customers":
         matches = db.scalars(
             select(Customer)
-            .where(func.lower(func.trim(Customer.customer_name)) == reference.casefold())
+            .where(
+                func.lower(func.trim(Customer.customer_name)) == reference.casefold()
+            )
             .limit(2)
         ).all()
         if len(matches) > 1:
@@ -6666,8 +6699,13 @@ def resolve_resource_record(db: Session, resource: str, item_ref: str) -> Any | 
                 (
                     candidate
                     for candidate in uncoded_tickets
-                    if f"TKT-{(candidate.date or date.today()).year}-{candidate.ticket_id:03d}".casefold()
-                    == reference.casefold()
+                    if (
+                        (
+                            f"TKT-{(candidate.date or date.today()).year}-"
+                            f"{candidate.ticket_id:03d}"
+                        ).casefold()
+                        == reference.casefold()
+                    )
                 ),
                 None,
             )
@@ -9002,9 +9040,9 @@ def migrate_legacy_schema() -> None:
                     )
                 )
         security_additions = {
-            "two_factor_secret_enc": "VARCHAR(512)",
+            "two_factor_secret_enc": "VARCHAR(512)",  # nosec B105
             "two_factor_enabled": "BOOLEAN NOT NULL DEFAULT FALSE",
-            "device_token_hash": "VARCHAR(64)",
+            "device_token_hash": "VARCHAR(64)",  # nosec B105
             "device_registered_at": "TIMESTAMP WITHOUT TIME ZONE",
         }
         missing_security_columns = [
@@ -9015,9 +9053,7 @@ def migrate_legacy_schema() -> None:
         if missing_security_columns:
             with engine.begin() as conn:
                 for name, ddl in missing_security_columns:
-                    conn.execute(
-                        text(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
-                    )
+                    conn.execute(text(f"ALTER TABLE users ADD COLUMN {name} {ddl}"))
         with engine.begin() as conn:
             conn.execute(
                 text(
