@@ -1557,22 +1557,72 @@ select[multiple].select {
     color: #fff
 }
 
-/* Consistent account footer across authenticated pages */
-.sidebar-bottom .logout-link {
-    display: block;
-    margin-top: 7px;
-    font-size: 11px;
-    color: #aab9d4;
-    text-decoration: none
-}
-
-.sidebar-bottom .logout-link:hover {
-    color: #fff;
-    text-decoration: underline
-}
-
+/* Unified authenticated account footer across every module. */
 .sidebar-bottom {
-    flex-shrink: 0
+    flex-shrink: 0;
+    min-width: 0;
+}
+
+.sidebar-bottom .gp-sidebar-identity {
+    min-width: 0;
+    flex: 1 1 auto;
+    overflow-wrap: anywhere;
+}
+
+.sidebar-bottom .gp-sidebar-account-email {
+    display: block;
+    color: #fff;
+    font-size: 11px;
+    font-weight: 800;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}
+
+.sidebar-bottom .gp-sidebar-account-name {
+    display: block;
+    margin-top: 2px;
+    color: #aab6cf;
+    font-size: 10px;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+}
+
+.sidebar-bottom .gp-sidebar-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    margin-top: 5px;
+}
+
+.sidebar-bottom .gp-sidebar-action {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    margin: 2px 0 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: #aab9d4;
+    font: inherit;
+    font-size: 11px;
+    line-height: 1.45;
+    text-align: left;
+    text-decoration: none;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+
+.sidebar-bottom .gp-sidebar-action:hover:not(:disabled) {
+    color: #fff;
+    text-decoration: underline;
+}
+
+.sidebar-bottom .gp-sidebar-action:disabled {
+    opacity: .55;
+    cursor: not-allowed;
 }
 
 

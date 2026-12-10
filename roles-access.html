@@ -8,7 +8,7 @@
   <title>Roles &amp; Access | Golden Pride</title>
 
   <!-- Keep the main Golden Pride stylesheet and application script. -->
-  <link rel="stylesheet" href="css/style.css">
+  <link rel="stylesheet" href="css/style.css?v=20261210-sidebar-unified-1">
 
   <!-- Role & Access styling is built into this page, so no extra CSS file is needed. -->
   <style>
@@ -281,12 +281,16 @@
         <a href="email-notifications.html"><span class="nav-icon">✉</span><span>Email Notifications</span></a>
       </nav>
 
-      <div class="sidebar-bottom">
-        <div class="avatar" data-customer-avatar>SA</div>
-        <div>
-          <strong data-customer-name>System Administrator</strong>
-          <small data-customer-email>admin@goldenpride.local</small>
-          <a href="login.html" data-logout class="logout-link">Sign out ↗</a>
+      <div class="sidebar-bottom gp-sidebar-profile" data-gp-sidebar-profile>
+        <div class="avatar" data-customer-avatar>GP</div>
+        <div class="gp-sidebar-identity">
+          <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
+          <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
+          <div class="gp-sidebar-actions">
+            <button type="button" class="logout-link gp-sidebar-action" data-reset-my-device>Reset My Device</button>
+            <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
+            <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
+          </div>
         </div>
       </div>
     </aside>
@@ -430,7 +434,7 @@
   </div>
 
   <!-- Keep the existing Golden Pride app script for shared navigation/session behavior. -->
-  <script src="js/app.js" defer></script>
+  <script src="js/app.js?v=20261210-sidebar-unified-1" defer></script>
 
   <!-- Role & Access search behavior is built into this page, so no extra JS file is needed. -->
   <script>
