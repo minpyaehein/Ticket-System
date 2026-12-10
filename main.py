@@ -51,7 +51,6 @@ from sqlalchemy import (
 )
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, sessionmaker
-from starlette.middleware.sessions import SessionMiddleware
 
 DataType = date
 _EMPTY_TEXT = ""
@@ -83,11 +82,13 @@ if DATABASE_URL.startswith("sqlite"):
     engine_options["connect_args"] = {"check_same_thread": False}
 engine = create_engine(DATABASE_URL, **engine_options)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
+# Persistent secret used to encrypt TOTP authenticator secrets at rest.
 SESSION_SECRET = os.getenv(
     "SESSION_SECRET", "replace-this-secret-before-deployment-" + secrets.token_hex(16)
 )
-# A fresh identifier per application process forces every browser to sign in again
-# after the server is stopped/restarted (for example, Ctrl+C then Uvicorn restart).
+# Diagnostic process identifier only. Authentication must not depend on this
+# value because Uvicorn workers have different process-local identifiers. Active
+# sessions are expired by heartbeat/idle timestamps and explicit revocation.
 APP_BOOT_ID = secrets.token_urlsafe(24)
 
 # Login policy is enforced by the FastAPI endpoint and persisted in the existing
@@ -96,12 +97,20 @@ LOGIN_ATTEMPT_WINDOW_SECONDS = 60.0
 LOGIN_MAX_FAILED_ATTEMPTS = 5
 LOGIN_LOCKOUT_SECONDS = 60.0
 SESSION_IDLE_TIMEOUT_SECONDS = 300
+SESSION_HEARTBEAT_INTERVAL_SECONDS = 20
+# Three missed 20-second heartbeats release a tab after an ungraceful server stop.
+SESSION_HEARTBEAT_STALE_SECONDS = 60
+SESSION_CLOSE_GRACE_SECONDS = 10
 TWO_FACTOR_PENDING_SECONDS = 300
+# One-time cleanup for sessions left active by versions that did not revoke them
+# during shutdown. The marker is stored in system_settings to avoid revoking new
+# logins on every worker startup.
+AUTH_SESSION_BOOT_RECOVERY_SETTING_KEY = "auth_session_boot_recovery_v1"
 TWO_FACTOR_MAX_ATTEMPTS = 5
 
 # This client-side monitor complements the server-side AuthSession timeout below.
-# It treats pointer/keyboard/touch/scroll activity and API requests as activity,
-# synchronizes activity across tabs, and asks the server to revoke an idle session.
+# It tracks activity independently in each tab and asks the server to revoke only
+# that tab's idle session.
 SESSION_TIMEOUT_CLIENT_SCRIPT = (
     "// Session timeout is handled by the single activity guard in js/app.js.\n"
 )
@@ -319,10 +328,33 @@ class AuthSession(Base):
         ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
     )
     device_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    tab_id_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    tab_id_hash: Mapped[str | None] = mapped_column(
+        String(64), nullable=True, index=True
+    )
+    boot_id: Mapped[str | None] = mapped_column(String(100), nullable=True)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
+    last_heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime)
+    close_requested_at: Mapped[datetime | None] = mapped_column(DateTime)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     revoked_at: Mapped[datetime | None] = mapped_column(DateTime)
+
+
+class AuthChallenge(Base):
+    """Persistent 2FA challenge isolated to one browser tab."""
+
+    __tablename__ = "auth_challenges"
+    tab_id_hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.user_id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    device_token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    two_factor_generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    mode: Mapped[str] = mapped_column(String(20), nullable=False)
+    boot_id: Mapped[str] = mapped_column(String(100), nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    takeover_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
 
 class UserTeamMembership(Base):
@@ -578,6 +610,7 @@ class LoginBody(BaseModel):
     username: str
     password: str
     device_token: str = Field(default="", max_length=128)
+    takeover: bool = False
 
 
 class TwoFactorVerifyBody(BaseModel):
@@ -601,6 +634,10 @@ class ChangePasswordBody(BaseModel):
 
 
 class TwoFactorResetBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=300)
+
+
+class DeviceResetBody(BaseModel):
     current_password: str = Field(min_length=1, max_length=300)
 
 
@@ -631,13 +668,8 @@ class EmailSettingsBody(BaseModel):
 
 
 app = FastAPI(title="Golden Pride Ticket Service API", version="1.0.0")
-app.add_middleware(
-    SessionMiddleware,
-    secret_key=SESSION_SECRET,
-    session_cookie="gp_session",
-    same_site="lax",
-    https_only=os.getenv("COOKIE_HTTPS_ONLY", "false").lower() == "true",
-)
+# Authentication is tab-scoped: every request carries the tab's random
+# X-GP-Tab-ID generated in sessionStorage. No shared browser auth cookie is used.
 
 
 @app.exception_handler(Exception)
@@ -769,105 +801,180 @@ def _verify_totp(secret: str, code: str, at_time: float | None = None) -> bool:
     return False
 
 
+def _get_tab_auth_challenge(request: Request, db: Session) -> AuthChallenge | None:
+    """Return this browser tab's pending 2FA challenge, never another tab's."""
+    return db.get(AuthChallenge, _request_tab_id_hash(request))
+
+
 def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
-    user_id = request.session.get("pending_user_id")
-    boot_id = request.session.get("pending_boot_id")
-    expires_at = request.session.get("pending_expires_at")
-    device_hash = str(request.session.get("pending_device_hash") or "")
-    pending_tab_hash = str(request.session.get("pending_tab_id_hash") or "")
-    supplied_tab_hash = _request_tab_id_hash(request)
-    if not pending_tab_hash or not hmac.compare_digest(
-        pending_tab_hash, supplied_tab_hash
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail=(
-                "This sign-in challenge belongs to another browser tab. "
-                "Start again here."
-            ),
-        )
-    mode = str(request.session.get("pending_two_factor_mode") or "")
-    if (
-        not user_id
-        or boot_id != APP_BOOT_ID
-        or not isinstance(expires_at, (int, float))
-        or _time.time() >= float(expires_at)
-        or not re.fullmatch(r"[0-9a-f]{64}", device_hash)
-        or mode not in {"setup", "verify"}
-    ):
-        request.session.clear()
+    tab_hash = _request_tab_id_hash(request)
+    challenge = db.get(AuthChallenge, tab_hash)
+    if challenge is None:
         raise HTTPException(
             status_code=401,
             detail="Your sign-in verification has expired. Please sign in again.",
         )
-    user = db.get(User, int(user_id))
-    if not user or not user.active:
-        request.session.clear()
-        raise HTTPException(status_code=401, detail="This account is no longer active.")
-    pending_generation = request.session.get("pending_2fa_generation")
+    now = datetime.utcnow()
     if (
-        not isinstance(pending_generation, int)
-        or isinstance(pending_generation, bool)
-        or pending_generation != int(user.two_factor_generation or 0)
+        challenge.expires_at <= now
+        or challenge.mode not in {"setup", "verify"}
     ):
-        request.session.clear()
+        db.delete(challenge)
+        db.commit()
+        raise HTTPException(
+            status_code=401,
+            detail="Your sign-in verification has expired. Please sign in again.",
+        )
+    user = db.get(User, int(challenge.user_id))
+    if not user or not user.active:
+        db.delete(challenge)
+        db.commit()
+        raise HTTPException(status_code=401, detail="This account is no longer active.")
+    if int(challenge.two_factor_generation) != int(user.two_factor_generation or 0):
+        db.delete(challenge)
+        db.commit()
         raise HTTPException(
             status_code=401,
             detail=(
                 "Your authenticator enrollment was reset or changed. "
-                "Please sign in again to continue."
+                "Please sign in again."
             ),
         )
     if user.device_token_hash and not hmac.compare_digest(
-        user.device_token_hash, device_hash
+        user.device_token_hash, challenge.device_token_hash
     ):
-        request.session.clear()
+        db.delete(challenge)
+        db.commit()
         raise HTTPException(
             status_code=403,
             detail=(
-                "This account is registered to another device. "
-                "Contact an administrator."
+                "This account's authorized device changed during sign-in. "
+                "Please sign in again."
             ),
         )
-    return user, device_hash, mode
+    return user, challenge.device_token_hash, challenge.mode
 
 
 def _lock_pending_2fa_user(request: Request, db: Session, user: User) -> User:
-    """Lock and refresh the user row before 2FA setup or verification.
-
-    This prevents a concurrent reset from racing an enrollment or OTP check.
-    """
+    """Lock and refresh user/challenge rows before 2FA setup or OTP verification."""
     locked_user = db.scalar(
         select(User)
         .where(User.user_id == user.user_id)
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    pending_generation = request.session.get("pending_2fa_generation")
+    challenge = _get_tab_auth_challenge(request, db)
     if (
         locked_user is None
         or not locked_user.active
-        or not isinstance(pending_generation, int)
-        or isinstance(pending_generation, bool)
-        or pending_generation != int(locked_user.two_factor_generation or 0)
+        or challenge is None
+        or challenge.expires_at <= datetime.utcnow()
+        or challenge.user_id != user.user_id
+        or int(challenge.two_factor_generation)
+        != int(locked_user.two_factor_generation or 0)
     ):
-        request.session.clear()
+        if challenge is not None:
+            db.delete(challenge)
+            db.commit()
         raise HTTPException(
             status_code=401,
             detail=(
-                "Your authenticator enrollment was reset or changed. "
-                "Please sign in again to continue."
+                "Your sign-in verification expired or was reset. "
+                "Please sign in again."
             ),
         )
     return locked_user
+
+
+def _expire_idle_user_sessions(
+    db: Session, sessions: list[AuthSession], now: datetime
+) -> list[AuthSession]:
+    """Release closed/stale tabs while retaining sessions with a live heartbeat.
+
+    The separate heartbeat clock is intentionally independent from the user's
+    five-minute inactivity clock. An open but idle tab keeps its concurrency lock;
+    a closed tab stops heartbeating and becomes reclaimable. A pagehide close mark
+    has a short grace period so same-tab page navigation can reattach first.
+    """
+    active: list[AuthSession] = []
+    for auth_session in sessions:
+        heartbeat_at = auth_session.last_heartbeat_at or auth_session.last_activity_at
+        close_requested_at = auth_session.close_requested_at
+        close_mark_expired = bool(
+            close_requested_at
+            and now - close_requested_at
+            >= timedelta(seconds=SESSION_CLOSE_GRACE_SECONDS)
+        )
+        heartbeat_expired = bool(
+            heartbeat_at is None
+            or now - heartbeat_at
+            >= timedelta(seconds=SESSION_HEARTBEAT_STALE_SECONDS)
+        )
+        if (
+            not auth_session.tab_id_hash
+            or close_mark_expired
+            or heartbeat_expired
+        ):
+            auth_session.revoked_at = now
+        else:
+            active.append(auth_session)
+    return active
+
+
+def _reject_duplicate_account_login(
+    request: Request, db: Session, user: User, tab_hash: str
+) -> None:
+    """Reject another live account session without disturbing its owning tab."""
+    now = datetime.utcnow()
+    sessions = db.scalars(
+        select(AuthSession)
+        .where(
+            AuthSession.user_id == user.user_id,
+            AuthSession.revoked_at.is_(None),
+        )
+        .with_for_update()
+    ).all()
+    active = _expire_idle_user_sessions(db, list(sessions), now)
+    conflicts = [
+        auth_session
+        for auth_session in active
+        if not auth_session.tab_id_hash
+        or not hmac.compare_digest(auth_session.tab_id_hash, tab_hash)
+    ]
+    if conflicts:
+        log_action(
+            db,
+            None,
+            "LOGIN_BLOCKED_CONCURRENT_SESSION",
+            "Authentication",
+            (
+                f"Blocked a duplicate sign-in attempt for {user.email}; "
+                "an existing tab remains active"
+            ),
+            request=request,
+            entity_id=user.user_id,
+            entity_label=user.email,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This account is already active in another tab or session. "
+                "Sign out from the other session before signing in here."
+            ),
+        )
+    if sessions:
+        db.commit()
 
 
 def _issue_authenticated_session(
     request: Request, db: Session, user: User, device_hash: str
 ) -> dict[str, Any]:
     now = datetime.utcnow()
-    # Serialize the first-device claim in PostgreSQL so two simultaneous first
-    # sign-ins cannot both claim the same account from different browsers.
+    tab_id_hash = _request_tab_id_hash(request)
+
+    # Serialize same-account concurrent sign-ins. The first tab keeps its session;
+    # a racing second tab receives HTTP 409 and cannot silently revoke the first.
     locked_state = db.execute(
         select(User.device_token_hash, User.active)
         .where(User.user_id == user.user_id)
@@ -888,18 +995,79 @@ def _issue_authenticated_session(
             ),
         )
 
-    tab_id_hash = str(request.session.get("pending_tab_id_hash") or "")
-    if not re.fullmatch(r"[0-9a-f]{64}", tab_id_hash):
+    challenge = db.get(AuthChallenge, tab_id_hash)
+    if (
+        challenge is None
+        or challenge.user_id != user.user_id
+        or challenge.expires_at <= now
+        or int(challenge.two_factor_generation) != int(user.two_factor_generation or 0)
+    ):
         raise HTTPException(
-            status_code=401, detail="The sign-in tab expired. Please sign in again."
+            status_code=401,
+            detail="Your sign-in verification expired. Please sign in again.",
         )
 
-    # One active server-side session per account. A successful new login on the
-    # authorized browser replaces any older session, including stale browser tabs.
-    db.query(AuthSession).filter(
-        AuthSession.user_id == user.user_id,
-        AuthSession.revoked_at.is_(None),
-    ).update({"revoked_at": now}, synchronize_session=False)
+    existing_sessions = db.scalars(
+        select(AuthSession)
+        .where(
+            AuthSession.user_id == user.user_id,
+            AuthSession.revoked_at.is_(None),
+        )
+        .with_for_update()
+    ).all()
+    active_sessions = _expire_idle_user_sessions(db, list(existing_sessions), now)
+    if challenge.takeover_requested:
+        # Do not interrupt the original session merely because a password was
+        # entered. Revoke it only after the new tab completes the required 2FA.
+        for auth_session in active_sessions:
+            auth_session.revoked_at = now
+        active_sessions = []
+
+    other_tab_sessions = [
+        auth_session
+        for auth_session in active_sessions
+        if not auth_session.tab_id_hash
+        or not hmac.compare_digest(auth_session.tab_id_hash, tab_id_hash)
+    ]
+    if other_tab_sessions:
+        log_action(
+            db,
+            None,
+            "LOGIN_BLOCKED_CONCURRENT_SESSION",
+            "Authentication",
+            (
+                f"Blocked a concurrent 2FA completion for {user.email}; "
+                "existing session preserved"
+            ),
+            request=request,
+            entity_id=user.user_id,
+            entity_label=user.email,
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This account is already active in another tab or session. "
+                "The original session remains signed in."
+            ),
+        )
+
+    # A fresh authentication in the same tab can replace its prior session only
+    # after successful 2FA. Also revoke that tab's former account session so a user
+    # switching accounts in one tab does not leave an orphaned active session.
+    for auth_session in active_sessions:
+        auth_session.revoked_at = now
+    same_tab_sessions = db.scalars(
+        select(AuthSession)
+        .where(
+            AuthSession.tab_id_hash == tab_id_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+        .with_for_update()
+    ).all()
+    for auth_session in same_tab_sessions:
+        auth_session.revoked_at = now
+
     raw_session_id = secrets.token_urlsafe(32)
     db.add(
         AuthSession(
@@ -907,14 +1075,14 @@ def _issue_authenticated_session(
             user_id=user.user_id,
             device_token_hash=device_hash,
             tab_id_hash=tab_id_hash,
+            boot_id=APP_BOOT_ID,
             last_activity_at=now,
+            last_heartbeat_at=now,
+            close_requested_at=None,
             created_at=now,
         )
     )
-    request.session.clear()
-    request.session["user_id"] = user.user_id
-    request.session["boot_id"] = APP_BOOT_ID
-    request.session["auth_session_id"] = raw_session_id
+    db.delete(challenge)
     log_action(
         db,
         {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
@@ -945,20 +1113,72 @@ def _revoke_user_sessions(db: Session, user_id: int) -> None:
         AuthSession.user_id == user_id,
         AuthSession.revoked_at.is_(None),
     ).update({"revoked_at": now}, synchronize_session=False)
+    db.query(AuthChallenge).filter(AuthChallenge.user_id == user_id).delete(
+        synchronize_session=False
+    )
+
+
+def _revoke_all_active_auth_state(db: Session) -> tuple[int, int]:
+    """Revoke active tab sessions and discard incomplete 2FA challenges.
+
+    This deliberately does not change passwords, device bindings, or enrolled
+    authenticator secrets. It is used only for a service restart/recovery event.
+    """
+    now = datetime.utcnow()
+    session_count = db.query(AuthSession).filter(
+        AuthSession.revoked_at.is_(None)
+    ).update({"revoked_at": now}, synchronize_session=False)
+    challenge_count = db.query(AuthChallenge).delete(synchronize_session=False)
+    return int(session_count or 0), int(challenge_count or 0)
+
+
+def _recover_auth_sessions_after_upgrade_once(db: Session) -> bool:
+    """Clear pre-fix persisted login locks exactly once after this upgrade.
+
+    The PostgreSQL transaction advisory lock serializes multiple application
+    workers so only the first startup performs the cleanup. Later workers see
+    the committed marker and leave sessions created by the new version alone.
+    """
+    bind = db.get_bind()
+    if bind is not None and bind.dialect.name == "postgresql":
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_name))"),
+            {"lock_name": AUTH_SESSION_BOOT_RECOVERY_SETTING_KEY},
+        )
+
+    if db.get(SystemSetting, AUTH_SESSION_BOOT_RECOVERY_SETTING_KEY) is not None:
+        return False
+
+    revoked_sessions, discarded_challenges = _revoke_all_active_auth_state(db)
+    db.add(
+        SystemSetting(
+            setting_key=AUTH_SESSION_BOOT_RECOVERY_SETTING_KEY,
+            setting_value="completed",
+        )
+    )
+    db.commit()
+    logger.warning(
+        "One-time authentication recovery completed: revoked %s persisted sessions "
+        "and removed %s pending 2FA challenges.",
+        revoked_sessions,
+        discarded_challenges,
+    )
+    return True
 
 
 def _reset_user_two_factor_enrollment(db: Session, user: User) -> None:
-    """Invalidate all current and pending 2FA state for this account."""
-    locked_user = db.scalar(
-        select(User).where(User.user_id == user.user_id).with_for_update()
-    )
-    if locked_user is None:
-        raise HTTPException(status_code=404, detail="User not found.")
-    locked_user.two_factor_secret_enc = None
-    locked_user.two_factor_enabled = False
-    locked_user.two_factor_verified = False
-    locked_user.two_factor_generation = int(locked_user.two_factor_generation or 0) + 1
-    _revoke_user_sessions(db, locked_user.user_id)
+    """Clear 2FA for a User row already locked by the calling endpoint.
+
+    Both self-service and administrator reset routes acquire the row lock before
+    calling this helper. Avoid taking a second FOR UPDATE lock on the same row;
+    doing so is unnecessary and has caused inconsistent reset behavior across
+    database drivers and concurrent requests.
+    """
+    user.two_factor_secret_enc = None
+    user.two_factor_enabled = False
+    user.two_factor_verified = False
+    user.two_factor_generation = int(user.two_factor_generation or 0) + 1
+    _revoke_user_sessions(db, user.user_id)
 
 
 def get_db() -> Generator[Session, None, None]:
@@ -974,65 +1194,54 @@ DB_SESSION_DEPENDENCY = Depends(get_db)
 
 
 def _require_current_server_session(request: Request, db: Session) -> int:
-    """Validate and refresh the revocable server-side session record."""
-    pending_tab_hash = str(request.session.get("pending_tab_id_hash") or "")
-    if pending_tab_hash:
-        supplied_tab_hash = _request_tab_id_hash(request)
-        if not hmac.compare_digest(pending_tab_hash, supplied_tab_hash):
-            # A pending login in another tab uses the same browser cookie. Do not
-            # clear that tab's pending challenge from this tab's rejected request.
-            raise HTTPException(
-                status_code=401,
-                detail="A sign-in is in progress in another browser tab.",
-            )
-    user_id = request.session.get("user_id")
-    boot_id = request.session.get("boot_id")
-    raw_session_id = request.session.get("auth_session_id")
-    if not user_id or boot_id != APP_BOOT_ID or not raw_session_id:
-        request.session.clear()
+    """Validate this tab's revocable server-side session without shared cookies."""
+    tab_hash = _request_tab_id_hash(request)
+    auth_session = db.scalar(
+        select(AuthSession)
+        .where(
+            AuthSession.tab_id_hash == tab_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+        .order_by(AuthSession.created_at.desc())
+    )
+    if auth_session is None:
         raise HTTPException(
             status_code=401,
-            detail="Your server session has expired. Please sign in again.",
+            detail="This browser tab has no active sign-in. Please sign in again.",
         )
-    auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
-    supplied_tab_hash = _request_tab_id_hash(request)
-    if auth_session is not None and auth_session.tab_id_hash:
-        if not hmac.compare_digest(auth_session.tab_id_hash, supplied_tab_hash):
-            # Do not clear SessionMiddleware's cookie here: it is shared across tabs,
-            # and clearing it from a duplicated tab would sign out the original tab.
-            raise HTTPException(
-                status_code=401,
-                detail=(
-                    "This tab does not own the active session. " "Please sign in again."
-                ),
-            )
-    elif auth_session is not None:
-        # Revoke old sessions that predate tab isolation and require fresh sign-in.
-        if auth_session.revoked_at is None:
-            auth_session.revoked_at = datetime.utcnow()
-            db.commit()
-        raise HTTPException(
-            status_code=401,
-            detail="Your session must be renewed. Please sign in again in this tab.",
-        )
-    session_user = db.get(User, int(user_id))
+    session_user = db.get(User, int(auth_session.user_id))
     if (
-        not auth_session
-        or auth_session.user_id != int(user_id)
-        or auth_session.revoked_at is not None
-        or not session_user
+        not session_user
         or not session_user.active
         or not session_user.device_token_hash
         or not hmac.compare_digest(
             auth_session.device_token_hash, session_user.device_token_hash
         )
     ):
-        request.session.clear()
+        auth_session.revoked_at = datetime.utcnow()
+        db.commit()
         raise HTTPException(
             status_code=401,
             detail="Your session is no longer valid. Please sign in again.",
         )
     now = datetime.utcnow()
+    heartbeat_at = auth_session.last_heartbeat_at or auth_session.last_activity_at
+    close_mark_expired = bool(
+        auth_session.close_requested_at
+        and now - auth_session.close_requested_at
+        >= timedelta(seconds=SESSION_CLOSE_GRACE_SECONDS)
+    )
+    heartbeat_expired = bool(
+        heartbeat_at is None
+        or now - heartbeat_at >= timedelta(seconds=SESSION_HEARTBEAT_STALE_SECONDS)
+    )
+    if close_mark_expired or heartbeat_expired:
+        auth_session.revoked_at = now
+        db.commit()
+        raise HTTPException(
+            status_code=401,
+            detail="This browser tab is no longer active. Please sign in again.",
+        )
     if (
         auth_session.last_activity_at is None
         or now - auth_session.last_activity_at
@@ -1040,7 +1249,6 @@ def _require_current_server_session(request: Request, db: Session) -> int:
     ):
         auth_session.revoked_at = now
         db.commit()
-        request.session.clear()
         raise HTTPException(
             status_code=401,
             detail=(
@@ -1049,15 +1257,16 @@ def _require_current_server_session(request: Request, db: Session) -> int:
             ),
         )
     auth_session.last_activity_at = now
+    auth_session.last_heartbeat_at = now
+    auth_session.close_requested_at = None
     db.commit()
-    return int(user_id)
+    return int(auth_session.user_id)
 
 
 def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str, Any]:
     user_id = _require_current_server_session(request, db)
     user = db.get(User, int(user_id))
     if not user or not user.active:
-        request.session.clear()
         raise HTTPException(
             status_code=401,
             detail="Your session is no longer valid. Please sign in again.",
@@ -1066,6 +1275,10 @@ def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str
         "/api/auth/change-password",
         "/api/auth/activity",
         "/api/auth/logout",
+        # Allow an authenticated user to reset a forgotten/lost authenticator
+        # even while a temporary password change is pending. The 2FA-reset
+        # endpoint separately verifies the current password before mutation.
+        "/api/auth/2fa/reset",
     }:
         raise HTTPException(
             status_code=403,
@@ -1105,23 +1318,33 @@ def _client_ip(request: Request | None) -> str | None:
     return str(request.client.host or "")[:64] or None
 
 
-def _login_throttle_storage_key(request: Request) -> str:
-    """Return a non-reversible per-client key for persistent login throttling."""
-    client_ip = _client_ip(request) or "unknown"
-    digest = hashlib.sha256(client_ip.encode("utf-8")).hexdigest()
-    return f"login_attempts:{digest}"
+def _login_throttle_storage_key(username: str, user: User | None) -> str:
+    """Return a stable, non-reversible lockout key for one account.
+
+    Registered accounts use their immutable user_id, so aliases, email casing,
+    and username formatting all resolve to the same counter. Unknown usernames
+    are isolated by their normalized submitted identifier; they never share a
+    limiter with another account or with every user behind the same IP address.
+    """
+    if user is not None:
+        identity = f"user_id:{user.user_id}"
+    else:
+        identity = f"unknown:{username.strip().casefold()}"
+    digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    return f"login_attempts:account:{digest}"
+
+
+def _login_throttle_account_key(storage_key: str) -> str:
+    """Expose only the digest to the login page for its per-account countdown."""
+    return storage_key.rsplit(":", 1)[-1]
 
 
 def _load_login_throttle_state(
-    db: Session, request: Request
-) -> tuple[str, dict[str, Any], int]:
-    (
-        "Lock and load a client's recent failures; return a Retry-After value "
-        "when blocked."
-    )
-    key = _login_throttle_storage_key(request)
+    db: Session, key: str
+) -> tuple[dict[str, Any], int]:
+    """Lock and load one account's failures; return Retry-After if locked."""
     if engine.dialect.name == "postgresql":
-        # Serialize login attempts for the same client across all FastAPI workers.
+        # Serialize attempts for this account across all FastAPI workers.
         db.execute(
             text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"), {"lock_key": key}
         )
@@ -1140,25 +1363,25 @@ def _load_login_throttle_state(
     except (TypeError, ValueError):
         locked_until = 0.0
     if locked_until > now:
-        return key, state, max(1, int(locked_until - now + 0.999))
+        return state, max(1, int(locked_until - now + 0.999))
 
-    # Expired lockouts start with a clean one-minute failure window.
+    # Remove an expired lockout row immediately. The next attempt starts a new
+    # failure window for this account; no stale cooldown timestamp is retained.
     if locked_until:
+        if setting is not None:
+            db.delete(setting)
+            db.flush()
         state = {}
     recent: list[float] = []
-    for stamp in (
-        state.get("failed_at", [])
-        if isinstance(state.get("failed_at", []), list)
-        else []
-    ):
+    failed_at = state.get("failed_at", [])
+    for stamp in failed_at if isinstance(failed_at, list) else []:
         try:
             value = float(stamp)
         except (TypeError, ValueError):
             continue
         if 0 <= now - value < LOGIN_ATTEMPT_WINDOW_SECONDS:
             recent.append(value)
-    state = {"failed_at": recent}
-    return key, state, 0
+    return {"failed_at": recent}, 0
 
 
 def _save_login_throttle_state(db: Session, key: str, state: dict[str, Any]) -> None:
@@ -1170,20 +1393,26 @@ def _save_login_throttle_state(db: Session, key: str, state: dict[str, Any]) -> 
         setting.setting_value = serialized
 
 
-def _record_failed_login(db: Session, key: str, state: dict[str, Any]) -> None:
+def _record_failed_login(db: Session, key: str, state: dict[str, Any]) -> int:
+    """Record one failure and return the cooldown seconds when it starts."""
     now = _time.time()
-    recent = [
-        float(stamp)
-        for stamp in state.get("failed_at", [])
-        if 0 <= now - float(stamp) < LOGIN_ATTEMPT_WINDOW_SECONDS
-    ]
+    recent: list[float] = []
+    for stamp in state.get("failed_at", []):
+        try:
+            value = float(stamp)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= now - value < LOGIN_ATTEMPT_WINDOW_SECONDS:
+            recent.append(value)
     recent.append(now)
     if len(recent) >= LOGIN_MAX_FAILED_ATTEMPTS:
+        locked_until = now + LOGIN_LOCKOUT_SECONDS
         _save_login_throttle_state(
-            db, key, {"failed_at": [], "locked_until": now + LOGIN_LOCKOUT_SECONDS}
+            db, key, {"failed_at": [], "locked_until": locked_until}
         )
-    else:
-        _save_login_throttle_state(db, key, {"failed_at": recent})
+        return max(1, int(locked_until - now + 0.999))
+    _save_login_throttle_state(db, key, {"failed_at": recent})
+    return 0
 
 
 def _clear_login_failures(db: Session, key: str) -> None:
@@ -1865,17 +2094,6 @@ def login(
     payload: LoginBody, request: Request, db: Session = DB_SESSION_DEPENDENCY
 ) -> dict[str, Any]:
     tab_id_hash = _request_tab_id_hash(request)
-    throttle_key, throttle_state, retry_after = _load_login_throttle_state(db, request)
-    if retry_after:
-        raise HTTPException(
-            status_code=429,
-            detail=(
-                f"Too many failed login attempts. Please try again in {retry_after}"
-                f" seconds."
-            ),
-            headers={"Retry-After": str(retry_after)},
-        )
-
     email = payload.username.strip().lower()
     if email == "admin":
         user = db.scalar(
@@ -1885,12 +2103,32 @@ def login(
         )
     else:
         user = db.scalar(select(User).where(func.lower(User.email) == email))
+
+    # Resolve the account before applying the limiter. Admin alias and email use
+    # the same user_id key, while unrelated accounts never share a localhost/IP
+    # counter. Unknown names receive their own isolated hashed identifier.
+    throttle_key = _login_throttle_storage_key(email, user)
+    throttle_state, retry_after = _load_login_throttle_state(db, throttle_key)
+    account_key = _login_throttle_account_key(throttle_key)
+    if retry_after:
+        raise HTTPException(
+            status_code=429,
+            detail=(
+                f"Too many failed login attempts for this account. Please try again "
+                f"in {retry_after} seconds."
+            ),
+            headers={
+                "Retry-After": str(retry_after),
+                "X-GP-Account-Key": account_key,
+            },
+        )
+
     if (
         not user
         or not user.active
         or not verify_password(payload.password, user.password_hash)
     ):
-        _record_failed_login(db, throttle_key, throttle_state)
+        failed_retry_after = _record_failed_login(db, throttle_key, throttle_state)
         log_action(
             db,
             None,
@@ -1901,8 +2139,22 @@ def login(
             entity_label=email,
         )
         db.commit()
+        if failed_retry_after:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    "Too many failed login attempts for this account. Please try "
+                    f"again in {failed_retry_after} seconds."
+                ),
+                headers={
+                    "Retry-After": str(failed_retry_after),
+                    "X-GP-Account-Key": account_key,
+                },
+            )
         raise HTTPException(
-            status_code=401, detail="The email or password is incorrect."
+            status_code=401,
+            detail="The email or password is incorrect.",
+            headers={"X-GP-Account-Key": account_key},
         )
 
     device_token = str(payload.device_token or "").strip().lower()
@@ -1915,6 +2167,11 @@ def login(
             ),
         )
     device_hash = _sha256_hex(device_token)
+    # Check concurrency before device binding: an account that is already active
+    # must receive the same explicit duplicate-session warning even when the
+    # second attempt originates from another browser/device.
+    if not payload.takeover:
+        _reject_duplicate_account_login(request, db, user, tab_id_hash)
     if user.device_token_hash and not hmac.compare_digest(
         user.device_token_hash, device_hash
     ):
@@ -1938,15 +2195,21 @@ def login(
             ),
         )
 
+    # A final locked check at successful 2FA completion protects simultaneous
+    # login races; the original session is never silently revoked.
     _clear_login_failures(db, throttle_key)
-    request.session.clear()
-    request.session["pending_user_id"] = user.user_id
-    request.session["pending_boot_id"] = APP_BOOT_ID
-    request.session["pending_expires_at"] = (
-        int(_time.time()) + TWO_FACTOR_PENDING_SECONDS
-    )
-    # A partially inconsistent old row must never be treated as verified.
-    # Revoke its old enrollment and force a fresh QR enrollment instead.
+
+    # Expired challenges are no longer useful. Purge them during login and replace
+    # only this tab's previous challenge; challenges in other tabs remain isolated.
+    db.query(AuthChallenge).filter(
+        AuthChallenge.expires_at <= datetime.utcnow()
+    ).delete(synchronize_session=False)
+    prior_challenge = db.get(AuthChallenge, tab_id_hash)
+    if prior_challenge is not None:
+        db.delete(prior_challenge)
+        db.flush()
+
+    # An inconsistent old row is never treated as verified; force fresh enrollment.
     if (user.two_factor_enabled or user.two_factor_verified) and not (
         user.two_factor_enabled
         and user.two_factor_verified
@@ -1963,26 +2226,36 @@ def login(
             entity_id=user.user_id,
             entity_label=user.email,
         )
-    request.session["pending_device_hash"] = device_hash
-    request.session["pending_tab_id_hash"] = tab_id_hash
-    request.session["pending_2fa_generation"] = int(user.two_factor_generation or 0)
-    request.session["pending_2fa_attempts"] = 0
-    if (
-        user.two_factor_enabled
+
+    mode = (
+        "verify"
+        if user.two_factor_enabled
         and user.two_factor_verified
         and user.two_factor_secret_enc
-    ):
-        request.session["pending_two_factor_mode"] = "verify"
-        db.commit()
+        else "setup"
+    )
+    db.add(
+        AuthChallenge(
+            tab_id_hash=tab_id_hash,
+            user_id=user.user_id,
+            device_token_hash=device_hash,
+            two_factor_generation=int(user.two_factor_generation or 0),
+            mode=mode,
+            takeover_requested=bool(payload.takeover),
+            boot_id=APP_BOOT_ID,
+            attempts=0,
+            expires_at=(
+                datetime.utcnow() + timedelta(seconds=TWO_FACTOR_PENDING_SECONDS)
+            ),
+            created_at=datetime.utcnow(),
+        )
+    )
+    db.commit()
+    if mode == "verify":
         return {
             "requires_2fa": True,
             "message": "Enter the current six-digit code from your authenticator app.",
         }
-
-    # Two-factor enrollment is required before an account receives an authenticated
-    # session. Existing accounts are enrolled on their next password sign-in.
-    request.session["pending_two_factor_mode"] = "setup"
-    db.commit()
     return {
         "requires_2fa_setup": True,
         "message": "Set up an authenticator app to finish signing in.",
@@ -2039,13 +2312,11 @@ def verify_two_factor(
     user, device_hash, mode = _pending_auth_user(request, db)
     user = _lock_pending_2fa_user(request, db, user)
     if mode == "setup" and (user.two_factor_enabled or user.two_factor_verified):
-        request.session.clear()
         raise HTTPException(
             status_code=409,
             detail="Authenticator enrollment is already complete. Sign in again.",
         )
     if mode == "verify" and not (user.two_factor_enabled and user.two_factor_verified):
-        request.session.clear()
         raise HTTPException(
             status_code=409,
             detail="Authenticator enrollment was reset. Sign in again to set it up.",
@@ -2057,14 +2328,22 @@ def verify_two_factor(
         )
     secret = _decrypt_totp_secret(user.two_factor_secret_enc)
     if not _verify_totp(secret, payload.code):
-        attempts = int(request.session.get("pending_2fa_attempts", 0)) + 1
-        request.session["pending_2fa_attempts"] = attempts
+        challenge = _get_tab_auth_challenge(request, db)
+        if challenge is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Your sign-in verification expired. Please sign in again.",
+            )
+        challenge.attempts = int(challenge.attempts or 0) + 1
+        attempts = challenge.attempts
         if attempts >= TWO_FACTOR_MAX_ATTEMPTS:
-            request.session.clear()
+            db.delete(challenge)
+            db.commit()
             raise HTTPException(
                 status_code=429,
                 detail="Too many incorrect authenticator codes. Please sign in again.",
             )
+        db.commit()
         raise HTTPException(
             status_code=401,
             detail=(
@@ -2094,7 +2373,10 @@ def cancel_two_factor(
     request: Request, db: Session = DB_SESSION_DEPENDENCY
 ) -> dict[str, str]:
     _pending_auth_user(request, db)
-    request.session.clear()
+    challenge = _get_tab_auth_challenge(request, db)
+    if challenge is not None:
+        db.delete(challenge)
+        db.commit()
     return {"message": "Sign-in verification cancelled."}
 
 
@@ -2103,7 +2385,6 @@ def me(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str, Any]:
     user_id = _require_current_server_session(request, db)
     user = db.get(User, int(user_id))
     if not user or not user.active:
-        request.session.clear()
         raise HTTPException(
             status_code=401,
             detail="Your session is no longer valid. Please sign in again.",
@@ -2132,36 +2413,90 @@ def record_auth_activity(
     return {"active": True}
 
 
+@app.post("/api/auth/heartbeat")
+def auth_session_heartbeat(
+    request: Request, db: Session = DB_SESSION_DEPENDENCY
+) -> dict[str, bool]:
+    """Refresh tab presence without extending the five-minute user-idle deadline."""
+    tab_hash = _request_tab_id_hash(request)
+    auth_session = db.scalar(
+        select(AuthSession)
+        .where(
+            AuthSession.tab_id_hash == tab_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+        .order_by(AuthSession.created_at.desc())
+    )
+    if auth_session is None:
+        raise HTTPException(status_code=401, detail="This tab has no active session.")
+    user = db.get(User, int(auth_session.user_id))
+    now = datetime.utcnow()
+    valid = bool(
+        user is not None
+        and user.active
+        and user.device_token_hash
+        and hmac.compare_digest(
+            auth_session.device_token_hash, user.device_token_hash
+        )
+        and auth_session.last_activity_at is not None
+        and now - auth_session.last_activity_at
+        < timedelta(seconds=SESSION_IDLE_TIMEOUT_SECONDS)
+    )
+    if not valid:
+        auth_session.revoked_at = now
+        db.commit()
+        raise HTTPException(status_code=401, detail="Your session has expired. Please sign in again.")
+    auth_session.last_heartbeat_at = now
+    auth_session.close_requested_at = None
+    db.commit()
+    return {"active": True}
+
+
+@app.post("/api/auth/tab-close")
+def mark_auth_tab_closing(
+    request: Request, db: Session = DB_SESSION_DEPENDENCY
+) -> dict[str, bool]:
+    """Mark a tab as closing; a new document in that tab can clear the mark."""
+    tab_hash = _request_tab_id_hash(request)
+    now = datetime.utcnow()
+    sessions = db.scalars(
+        select(AuthSession).where(
+            AuthSession.tab_id_hash == tab_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+    ).all()
+    for auth_session in sessions:
+        auth_session.close_requested_at = now
+    challenge = db.get(AuthChallenge, tab_hash)
+    if challenge is not None:
+        db.delete(challenge)
+    db.commit()
+    return {"closing": True}
+
+
 @app.post("/api/auth/idle-timeout")
 def revoke_idle_session(
     request: Request, db: Session = DB_SESSION_DEPENDENCY
 ) -> dict[str, bool]:
-    """Revoke the current server-side session when the browser idle timer expires."""
-    pending_tab_hash = str(request.session.get("pending_tab_id_hash") or "")
-    if pending_tab_hash:
-        try:
-            supplied_tab_hash = _request_tab_id_hash(request)
-        except HTTPException:
-            return {"expired": True, "isolated": True}
-        if not hmac.compare_digest(pending_tab_hash, supplied_tab_hash):
-            return {"expired": True, "isolated": True}
+    """Revoke only this browser tab's session/challenge when its idle timer expires."""
+    try:
+        tab_hash = _request_tab_id_hash(request)
+    except HTTPException:
+        return {"expired": True, "isolated": True}
 
-    raw_session_id = request.session.get("auth_session_id")
-    if raw_session_id:
-        auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
-        if auth_session is not None:
-            try:
-                supplied_tab_hash = _request_tab_id_hash(request)
-            except HTTPException:
-                return {"expired": True, "isolated": True}
-            if not auth_session.tab_id_hash or not hmac.compare_digest(
-                auth_session.tab_id_hash, supplied_tab_hash
-            ):
-                return {"expired": True, "isolated": True}
-            if auth_session.revoked_at is None:
-                auth_session.revoked_at = datetime.utcnow()
-                db.commit()
-    request.session.clear()
+    challenge = db.get(AuthChallenge, tab_hash)
+    if challenge is not None:
+        db.delete(challenge)
+    auth_sessions = db.scalars(
+        select(AuthSession).where(
+            AuthSession.tab_id_hash == tab_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+    ).all()
+    now = datetime.utcnow()
+    for auth_session in auth_sessions:
+        auth_session.revoked_at = now
+    db.commit()
     return {"expired": True}
 
 
@@ -2181,13 +2516,20 @@ def logout(
         entity_id=actor.get("user_id"),
         entity_label=actor.get("email"),
     )
-    raw_session_id = request.session.get("auth_session_id")
-    if raw_session_id:
-        auth_session = db.get(AuthSession, _sha256_hex(str(raw_session_id)))
-        if auth_session and auth_session.revoked_at is None:
-            auth_session.revoked_at = datetime.utcnow()
+    tab_hash = _request_tab_id_hash(request)
+    auth_sessions = db.scalars(
+        select(AuthSession).where(
+            AuthSession.tab_id_hash == tab_hash,
+            AuthSession.revoked_at.is_(None),
+        )
+    ).all()
+    now = datetime.utcnow()
+    for auth_session in auth_sessions:
+        auth_session.revoked_at = now
+    challenge = db.get(AuthChallenge, tab_hash)
+    if challenge is not None:
+        db.delete(challenge)
     db.commit()
-    request.session.clear()
     return {"message": "Signed out successfully."}
 
 
@@ -2932,6 +3274,48 @@ def admin_reset_authorized_device(
     }
 
 
+@app.post("/api/auth/device/reset")
+def self_reset_authorized_device(
+    payload: DeviceResetBody,
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, str]:
+    """Allow Admin, Agent and Customer to reset only their own device binding."""
+    user = db.scalar(
+        select(User).where(User.user_id == int(actor["user_id"])).with_for_update()
+    )
+    if user is None or not user.active:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=401, detail="Your current password is incorrect."
+        )
+
+    # Do not modify password_hash, must_change_password or authenticator enrollment.
+    # Revoke only this user's sessions/challenges and clear their device binding.
+    user.device_token_hash = None
+    user.device_registered_at = None
+    _revoke_user_sessions(db, user.user_id)
+    log_action(
+        db,
+        actor,
+        "DEVICE_RESET_SELF",
+        "Authentication",
+        f"User reset their own authorized browser device for {user.email}",
+        request=request,
+        entity_id=user.user_id,
+        entity_label=user.email,
+    )
+    db.commit()
+    return {
+        "message": (
+            "Your authorized device was reset. You have been signed out. "
+            "Your next sign-in will register this browser and still require 2FA."
+        )
+    }
+
+
 @app.post("/api/auth/2fa/reset")
 def self_reset_two_factor(
     payload: TwoFactorResetBody,
@@ -2961,7 +3345,6 @@ def self_reset_two_factor(
         entity_label=user.email,
     )
     db.commit()
-    request.session.clear()
     return {
         "message": (
             "Your authenticator enrollment was reset. You have been signed out; "
@@ -3008,8 +3391,6 @@ def admin_reset_two_factor(
         },
     )
     db.commit()
-    if int(actor.get("user_id") or 0) == user.user_id:
-        request.session.clear()
     return {
         "message": (
             f"Authenticator reset for {user.email}. "
@@ -9301,6 +9682,59 @@ def migrate_legacy_schema() -> None:
                 conn.execute(
                     text("ALTER TABLE auth_sessions ADD COLUMN tab_id_hash VARCHAR(64)")
                 )
+        if "boot_id" not in auth_session_columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE auth_sessions ADD COLUMN boot_id VARCHAR(100)")
+                )
+        if "last_heartbeat_at" not in auth_session_columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE auth_sessions ADD COLUMN last_heartbeat_at TIMESTAMP")
+                )
+        if "close_requested_at" not in auth_session_columns:
+            with engine.begin() as conn:
+                conn.execute(
+                    text("ALTER TABLE auth_sessions ADD COLUMN close_requested_at TIMESTAMP")
+                )
+        # Existing authenticated sessions remain valid after migration; their last
+        # known activity is the best initial heartbeat timestamp available.
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE auth_sessions SET last_heartbeat_at = last_activity_at "
+                    "WHERE last_heartbeat_at IS NULL"
+                )
+            )
+        if "auth_challenges" in inspector.get_table_names():
+            challenge_columns = {
+                col["name"] for col in inspector.get_columns("auth_challenges")
+            }
+            if "takeover_requested" not in challenge_columns:
+                with engine.begin() as conn:
+                    conn.execute(
+                        text(
+                            "ALTER TABLE auth_challenges ADD COLUMN "
+                            "takeover_requested BOOLEAN NOT NULL DEFAULT FALSE"
+                        )
+                    )
+        # Expire sessions created before tab/process-scoped authentication. They
+        # cannot be safely assigned to a specific browser tab and must not block
+        # fresh sign-ins after the update.
+        with engine.begin() as conn:
+            conn.execute(
+                text(
+                    "UPDATE auth_sessions SET revoked_at = CURRENT_TIMESTAMP "
+                    "WHERE (tab_id_hash IS NULL OR boot_id IS NULL) "
+                    "AND revoked_at IS NULL"
+                )
+            )
+            conn.execute(
+                text(
+                    "CREATE INDEX IF NOT EXISTS ix_auth_sessions_tab_id_hash "
+                    "ON auth_sessions (tab_id_hash)"
+                )
+            )
     if "audit_logs" in inspector.get_table_names():
         existing = {col["name"] for col in inspector.get_columns("audit_logs")}
         additions = {
@@ -9535,6 +9969,14 @@ async def startup() -> None:
     # This function is idempotent: it adds missing defaults without replacing custom
     # teams.
     ensure_default_support_teams()
+    # Existing Main 8.0 deployments may still contain active rows written before
+    # restart cleanup was added. Clear those once, without touching account 2FA or
+    # device enrollment, before accepting the first post-upgrade sign-in.
+    recovery_db = SessionLocal()
+    try:
+        _recover_auth_sessions_after_upgrade_once(recovery_db)
+    finally:
+        recovery_db.close()
     _daily_summary_task = asyncio.create_task(daily_summary_loop())
     _email_retry_task = asyncio.create_task(email_retry_loop())
     _scheduled_ticket_event_task = asyncio.create_task(scheduled_ticket_event_loop())
@@ -9554,8 +9996,32 @@ async def shutdown() -> None:
     _email_retry_task = None
     _scheduled_ticket_event_task = None
 
+    # A normal Ctrl+C / service stop must not leave concurrency locks behind.
+    # The next run starts clean and every user completes the normal password + 2FA
+    # flow again. This does not erase device binding or authenticator enrollment.
+    shutdown_db = SessionLocal()
+    try:
+        revoked_sessions, discarded_challenges = _revoke_all_active_auth_state(
+            shutdown_db
+        )
+        shutdown_db.commit()
+        logger.info(
+            "Server shutdown revoked %s active tab sessions and removed %s pending "
+            "2FA challenges.",
+            revoked_sessions,
+            discarded_challenges,
+        )
+    except Exception:
+        shutdown_db.rollback()
+        logger.exception(
+            "Could not clear authentication locks during shutdown; stale-session "
+            "heartbeat expiry remains the fallback."
+        )
+    finally:
+        shutdown_db.close()
 
-# Keep the original standalone HTML pages and CSS, now served on the API's origin.
+
+# Keep the original standalone HTML pages and CSS, now served to the API's origin.
 @app.get("/{page_name}", include_in_schema=False)
 def serve_frontend_page(page_name: str, request: Request) -> Response:
     """Serve frontend pages without exposing their .html file extension.

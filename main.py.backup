@@ -7757,8 +7757,8 @@ def seed_database() -> None:
             db.flush()
             users = [
                 User(
-                    fullname="System Administrator",
-                    email="admin@goldenpride.local",
+                    fullname="",
+                    email="",
                     password_hash=hash_password(secrets.token_urlsafe(32)),
                     role="admin",
                     must_change_password=True,
