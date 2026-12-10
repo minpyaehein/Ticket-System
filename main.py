@@ -352,7 +352,9 @@ class AuthChallenge(Base):
     mode: Mapped[str] = mapped_column(String(20), nullable=False)
     boot_id: Mapped[str] = mapped_column(String(100), nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    takeover_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    takeover_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
@@ -815,10 +817,7 @@ def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
             detail="Your sign-in verification has expired. Please sign in again.",
         )
     now = datetime.utcnow()
-    if (
-        challenge.expires_at <= now
-        or challenge.mode not in {"setup", "verify"}
-    ):
+    if challenge.expires_at <= now or challenge.mode not in {"setup", "verify"}:
         db.delete(challenge)
         db.commit()
         raise HTTPException(
@@ -907,14 +906,9 @@ def _expire_idle_user_sessions(
         )
         heartbeat_expired = bool(
             heartbeat_at is None
-            or now - heartbeat_at
-            >= timedelta(seconds=SESSION_HEARTBEAT_STALE_SECONDS)
+            or now - heartbeat_at >= timedelta(seconds=SESSION_HEARTBEAT_STALE_SECONDS)
         )
-        if (
-            not auth_session.tab_id_hash
-            or close_mark_expired
-            or heartbeat_expired
-        ):
+        if not auth_session.tab_id_hash or close_mark_expired or heartbeat_expired:
             auth_session.revoked_at = now
         else:
             active.append(auth_session)
@@ -1125,9 +1119,11 @@ def _revoke_all_active_auth_state(db: Session) -> tuple[int, int]:
     authenticator secrets. It is used only for a service restart/recovery event.
     """
     now = datetime.utcnow()
-    session_count = db.query(AuthSession).filter(
-        AuthSession.revoked_at.is_(None)
-    ).update({"revoked_at": now}, synchronize_session=False)
+    session_count = (
+        db.query(AuthSession)
+        .filter(AuthSession.revoked_at.is_(None))
+        .update({"revoked_at": now}, synchronize_session=False)
+    )
     challenge_count = db.query(AuthChallenge).delete(synchronize_session=False)
     return int(session_count or 0), int(challenge_count or 0)
 
@@ -1339,9 +1335,7 @@ def _login_throttle_account_key(storage_key: str) -> str:
     return storage_key.rsplit(":", 1)[-1]
 
 
-def _load_login_throttle_state(
-    db: Session, key: str
-) -> tuple[dict[str, Any], int]:
+def _load_login_throttle_state(db: Session, key: str) -> tuple[dict[str, Any], int]:
     """Lock and load one account's failures; return Retry-After if locked."""
     if engine.dialect.name == "postgresql":
         # Serialize attempts for this account across all FastAPI workers.
@@ -2435,9 +2429,7 @@ def auth_session_heartbeat(
         user is not None
         and user.active
         and user.device_token_hash
-        and hmac.compare_digest(
-            auth_session.device_token_hash, user.device_token_hash
-        )
+        and hmac.compare_digest(auth_session.device_token_hash, user.device_token_hash)
         and auth_session.last_activity_at is not None
         and now - auth_session.last_activity_at
         < timedelta(seconds=SESSION_IDLE_TIMEOUT_SECONDS)
@@ -2445,7 +2437,10 @@ def auth_session_heartbeat(
     if not valid:
         auth_session.revoked_at = now
         db.commit()
-        raise HTTPException(status_code=401, detail="Your session has expired. Please sign in again.")
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please sign in again.",
+        )
     auth_session.last_heartbeat_at = now
     auth_session.close_requested_at = None
     db.commit()
@@ -9690,12 +9685,18 @@ def migrate_legacy_schema() -> None:
         if "last_heartbeat_at" not in auth_session_columns:
             with engine.begin() as conn:
                 conn.execute(
-                    text("ALTER TABLE auth_sessions ADD COLUMN last_heartbeat_at TIMESTAMP")
+                    text(
+                        "ALTER TABLE auth_sessions ADD COLUMN "
+                        "last_heartbeat_at TIMESTAMP"
+                    )
                 )
         if "close_requested_at" not in auth_session_columns:
             with engine.begin() as conn:
                 conn.execute(
-                    text("ALTER TABLE auth_sessions ADD COLUMN close_requested_at TIMESTAMP")
+                    text(
+                        "ALTER TABLE auth_sessions ADD COLUMN "
+                        "close_requested_at TIMESTAMP"
+                    )
                 )
         # Existing authenticated sessions remain valid after migration; their last
         # known activity is the best initial heartbeat timestamp available.
