@@ -6,7 +6,7 @@
         <meta charset="utf-8" />
         <meta content="width=device-width,initial-scale=1" name="viewport" />
         <title>My Dashboard | Golden Pride</title>
-        <link href="css/style.css" rel="stylesheet" />
+        <link href="css/style.css?v=20261210-sidebar-unified-1" rel="stylesheet" />
 </head>
 
 <body>
@@ -23,11 +23,20 @@
                                         href="user-service-catalog.html"><span class="nav-icon">☷</span><span>Service
                                                 Catalog</span></a><a href="user-assets.html"><span
                                                 class="nav-icon">▧</span><span>My Assets</span></a></nav>
-                        <div class="sidebar-bottom">
-                                <div class="avatar" data-customer-avatar="">GP</div>
-                                <div><strong data-customer-name="">Signed-in customer</strong><small
-                                                data-customer-email="">customer@goldenpride.local</small><a
-                                                class="logout-link" data-logout="" href="login.html">Sign out ↗</a>
+                        <div class="sidebar-bottom gp-sidebar-profile" data-gp-sidebar-profile>
+                                <div class="avatar" data-customer-avatar>GP</div>
+                                <div class="gp-sidebar-identity">
+                                        <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading
+                                                account…</strong>
+                                        <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
+                                        <div class="gp-sidebar-actions">
+                                                <button type="button" class="logout-link gp-sidebar-action"
+                                                        data-reset-my-device>Reset My Device</button>
+                                                <button type="button" class="logout-link gp-sidebar-action"
+                                                        data-reset-my-2fa>Reset 2FA</button>
+                                                <a href="login.html" class="logout-link gp-sidebar-action"
+                                                        data-logout>Sign Out ↗</a>
+                                        </div>
                                 </div>
                         </div>
                 </aside>
@@ -105,7 +114,7 @@
 
                 </main>
         </div>
-        <script defer="" src="js/app.js"></script>
+        <script defer="" src="js/app.js?v=20261210-sidebar-unified-1"></script>
 </body>
 
 </html>

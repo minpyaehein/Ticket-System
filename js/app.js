@@ -126,6 +126,8 @@
   // Save the scroll offset for this exact URL before leaving or refreshing.
   // Do not delete the destination's saved offset: Back/Forward must be able
   // to restore the position previously saved for that page.
+  document.addEventListener('click', markTabNavigationIntent, true);
+  document.addEventListener('submit', markTabNavigationIntent, true);
   window.addEventListener('pagehide', () => {
     try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (_) { }
   });
@@ -237,12 +239,19 @@
   const IDLE_TIMEOUT_MS = 5 * 60 * 1000;
   const LAST_ACTIVITY_KEY = 'gpLastUserActivityAt';
   const TAB_ID_KEY = 'gpBrowserTabSessionId';
-  const TAB_OWNER_PREFIX = 'gpBrowserTabOwner:';
   const TAB_CHANNEL_NAME = 'gp-browser-tab-isolation-v1';
   const TAB_INSTANCE_ID = createSecureHexId();
   let tabSessionId = '';
   let tabChannel = null;
   let lastSharedActivityWrite = 0;
+  let tabNavigationIntentUntil = 0;
+  let heartbeatTimer = null;
+  let tabRevocationPromise = null;
+  let forceSignOutPromise = null;
+
+  function markTabNavigationIntent() {
+    tabNavigationIntentUntil = Date.now() + 30000;
+  }
 
   function createSecureHexId() {
     const bytes = new Uint8Array(32);
@@ -258,17 +267,15 @@
     try { candidate = sessionStorage.getItem(TAB_ID_KEY) || ''; } catch (_) { }
     if (!/^[0-9a-f]{64}$/.test(candidate)) candidate = createSecureHexId();
 
+    // sessionStorage is scoped to one top-level tab and survives full-page
+    // navigation within that tab. Do not use a persistent localStorage owner
+    // marker here: TAB_INSTANCE_ID is new for every document load, so a marker
+    // left behind by a page transition or browser crash can be mistaken for a
+    // second live tab. That changes the tab ID after 2FA, making /api/auth/me
+    // reject the freshly-created session and leaving a zombie lock behind.
+    // BroadcastChannel is used only to detect another *currently open* tab that
+    // inherited a copied sessionStorage ID (for example, Duplicate Tab).
     let duplicateDetected = false;
-    const ownerKey = TAB_OWNER_PREFIX + candidate;
-    try {
-      const storedOwner = JSON.parse(localStorage.getItem(ownerKey) || 'null');
-      // Treat any marker owned by another live-or-stale tab as a duplicate.
-      // A stale marker after a browser crash fails closed (fresh login) instead
-      // of allowing a copied sessionStorage identifier to reuse an old session.
-      if (storedOwner && storedOwner.instanceId !== TAB_INSTANCE_ID) {
-        duplicateDetected = true;
-      }
-    } catch (_) { }
 
     if (typeof BroadcastChannel === 'function') {
       try {
@@ -303,12 +310,7 @@
         });
       }
       tabSessionId = candidate;
-      try {
-        sessionStorage.setItem(TAB_ID_KEY, tabSessionId);
-        localStorage.setItem(TAB_OWNER_PREFIX + tabSessionId, JSON.stringify({
-          instanceId: TAB_INSTANCE_ID, createdAt: Date.now()
-        }));
-      } catch (_) { }
+      try { sessionStorage.setItem(TAB_ID_KEY, tabSessionId); } catch (_) { }
       return tabSessionId;
     });
   }
@@ -321,11 +323,17 @@
   }
 
   function releaseTabOwner() {
-    try {
-      const ownerKey = TAB_OWNER_PREFIX + tabSessionId;
-      const owner = JSON.parse(localStorage.getItem(ownerKey) || 'null');
-      if (owner?.instanceId === TAB_INSTANCE_ID) localStorage.removeItem(ownerKey);
-    } catch (_) { }
+    if (tabSessionId && Date.now() > tabNavigationIntentUntil) {
+      try {
+        fetch('/api/auth/tab-close', {
+          method: 'POST', credentials: 'same-origin', cache: 'no-store',
+          keepalive: true, headers: { 'Content-Type': 'application/json', 'X-GP-Tab-ID': tabSessionId }, body: '{}'
+        }).catch(() => { });
+      } catch (_) { }
+    }
+    // The tab ID is kept in sessionStorage for the next document in this same
+    // tab. Closing the BroadcastChannel releases duplicate-tab detection; there
+    // is intentionally no localStorage lease to go stale across navigation.
     try { tabChannel?.close(); } catch (_) { }
     tabChannel = null;
   }
@@ -403,7 +411,7 @@
     dialog.querySelector('[data-alert-ok]').focus();
     return dialog;
   }
-  function requestPasswordDialog(message, title = 'Confirm your password') {
+  function requestPasswordDialog(message, title = 'Confirm your password', submitLabel = 'Continue') {
     return new Promise(resolve => {
       const dialog = document.createElement('dialog');
       dialog.className = 'gp-confirm-dialog gp-password-confirm-dialog';
@@ -420,6 +428,7 @@
         </form>`;
       dialog.querySelector('h2').textContent = title;
       dialog.querySelector('p').textContent = message;
+      dialog.querySelector('button[type=submit]').textContent = submitLabel;
       const form = dialog.querySelector('form');
       const input = dialog.querySelector('input');
       let settled = false;
@@ -467,16 +476,44 @@
       cancel.focus();
     });
   }
+  function revokeCurrentTabSession() {
+    if (!/^[0-9a-f]{64}$/.test(tabSessionId || '')) return Promise.resolve(false);
+    if (tabRevocationPromise) return tabRevocationPromise;
+    try {
+      // Await the server-side lock release before redirecting to login. A fire-and-
+      // forget request could race the next login and leave a fresh session blocked.
+      tabRevocationPromise = fetch('/api/auth/idle-timeout', {
+        method: 'POST', credentials: 'same-origin', cache: 'no-store', keepalive: true,
+        headers: { 'Content-Type': 'application/json', 'X-GP-Tab-ID': tabSessionId }, body: '{}'
+      }).then(() => true, () => false).finally(() => { tabRevocationPromise = null; });
+      return tabRevocationPromise;
+    } catch (_) {
+      tabRevocationPromise = null;
+      return Promise.resolve(false);
+    }
+  }
   function stopIdleGuard() {
     idleGuardActive = false;
     if (idleGuardTimer) window.clearTimeout(idleGuardTimer);
+    if (heartbeatTimer) window.clearInterval(heartbeatTimer);
     idleGuardTimer = null;
+    heartbeatTimer = null;
   }
   function forceSignOut() {
+    if (forceSignOutPromise) return forceSignOutPromise;
+    if (!idleGuardActive && !currentUser) return Promise.resolve();
     stopIdleGuard();
     currentUser = null;
     clearSession();
-    if (file !== 'login.html') location.replace('login.html?expired=1');
+    forceSignOutPromise = revokeCurrentTabSession().finally(() => {
+      if (file !== 'login.html') {
+        // This is an intentional route change, not a closed-tab signal.
+        markTabNavigationIntent();
+        location.replace('login.html?expired=1');
+      }
+      forceSignOutPromise = null;
+    });
+    return forceSignOutPromise;
   }
   function markSharedActivity() {
     if (!idleGuardActive) return;
@@ -501,8 +538,7 @@
         scheduleIdleLogout();
         return;
       }
-      // Ask the server to revoke the session as well as clearing the browser UI.
-      fetch('/api/auth/idle-timeout', { method: 'POST', credentials: 'same-origin', cache: 'no-store', keepalive: true, headers: { 'X-GP-Tab-ID': getTabSessionId() } }).catch(() => { });
+      // Revoke the server-side tab lock before clearing the browser UI.
       forceSignOut();
     }, remaining);
   }
@@ -526,6 +562,12 @@
     ['mousemove', 'mousedown', 'click', 'keydown', 'touchstart', 'pointerdown', 'scroll', 'wheel'].forEach(type => {
       document.addEventListener(type, registerActivity, { passive: true });
     });
+    heartbeatTimer = window.setInterval(() => {
+      if (!idleGuardActive) return;
+      api('/api/auth/heartbeat', { method: 'POST' }).catch(error => {
+        if (error.status === 401 || error.status === 403) forceSignOut();
+      });
+    }, 20000);
     scheduleIdleLogout();
   }
   async function api(url, options = {}) {
@@ -536,7 +578,18 @@
     const contentType = response.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await response.json() : await response.text();
     if (!response.ok) {
-      if (response.status === 401 && idleGuardActive && !String(url).includes('/api/auth/logout')) forceSignOut();
+      const requestPath = String(url).split('?', 1)[0];
+      // A 401 from these two password-confirmed security actions means the
+      // entered CURRENT PASSWORD was rejected, not that the tab session expired.
+      // Keep the current tab alive so the user can correct the password and retry.
+      const credentialConfirmationFailure = [
+        '/api/auth/device/reset',
+        '/api/auth/2fa/reset'
+      ].includes(requestPath);
+      if (response.status === 401 && idleGuardActive &&
+        !String(url).includes('/api/auth/logout') && !credentialConfirmationFailure) {
+        forceSignOut();
+      }
       let detail = data && typeof data === 'object'
         ? (data.detail || data.message || `Request failed (${response.status})`)
         : '';
@@ -547,7 +600,11 @@
         detail = plain && plain.length < 320 ? plain : `Server error (${response.status}). Check the Uvicorn terminal for the full error details.`;
       }
       if (!detail) detail = `Request failed (${response.status})`;
-      const error = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail)); error.status = response.status; throw error;
+      const error = new Error(typeof detail === 'string' ? detail : JSON.stringify(detail));
+      error.status = response.status;
+      error.retryAfter = Number(response.headers.get('Retry-After') || 0);
+      error.accountKey = response.headers.get('X-GP-Account-Key') || '';
+      throw error;
     }
     return data;
   }
@@ -620,24 +677,182 @@
     }
     const showError = message => { errorBox.textContent = message; errorBox.classList.add('show'); };
     const hideError = () => errorBox.classList.remove('show');
+
+    // A successful self-service 2FA reset redirects to login so the user can
+    // enroll a fresh authenticator. Show a durable notice on that page instead
+    // of a toast that disappears during navigation.
+    const resetNoticeUrl = new URL(location.href);
+    if (resetNoticeUrl.searchParams.get('two-factor-reset') === '1') {
+      const notice = document.createElement('div');
+      notice.className = 'gp-security-reset-notice';
+      notice.setAttribute('role', 'status');
+      notice.setAttribute('aria-live', 'polite');
+      notice.textContent = 'Your authenticator was reset successfully. Sign in with your password; Golden Pride will show a new QR code so you can enroll your authenticator again.';
+      Object.assign(notice.style, {
+        margin: '0 0 14px', padding: '12px 14px', borderRadius: '10px',
+        border: '1px solid #b9e2cf', background: '#effaf4', color: '#176b50',
+        fontSize: '13px', lineHeight: '1.5', fontWeight: '600'
+      });
+      errorBox.insertAdjacentElement('beforebegin', notice);
+      resetNoticeUrl.searchParams.delete('two-factor-reset');
+      history.replaceState({}, '', resetNoticeUrl.pathname + resetNoticeUrl.search + resetNoticeUrl.hash);
+    }
+
+    const usernameInput = document.getElementById('username');
+    const loginButton = form.querySelector('[type="submit"]');
+    const defaultLoginButtonText = loginButton?.textContent.trim() || 'Sign in →';
+    const LOGIN_COOLDOWN_ALIAS_PREFIX = 'gpLoginCooldownAlias:';
+    const LOGIN_COOLDOWN_PREFIX = 'gpLoginCooldown:';
+    let loginCooldownTimer = null;
+    let loginSubmitting = false;
+
+    const normalizeLoginIdentifier = value => String(value || '').trim().toLowerCase();
+    const loginAliasStorageKey = identifier =>
+      `${LOGIN_COOLDOWN_ALIAS_PREFIX}${encodeURIComponent(normalizeLoginIdentifier(identifier))}`;
+    const getLoginCooldownIdentity = identifier => {
+      const normalized = normalizeLoginIdentifier(identifier);
+      if (!normalized) return '';
+      try {
+        const mapped = localStorage.getItem(loginAliasStorageKey(normalized)) || '';
+        if (/^[0-9a-f]{64}$/.test(mapped)) return `account:${mapped}`;
+      } catch (_) { }
+      return `identifier:${normalized}`;
+    };
+    const getLoginCooldownStorageKey = identifier => {
+      const identity = getLoginCooldownIdentity(identifier);
+      return identity ? `${LOGIN_COOLDOWN_PREFIX}${encodeURIComponent(identity)}` : '';
+    };
+    const rememberLoginAccountKey = (identifier, accountKey) => {
+      if (!/^[0-9a-f]{64}$/.test(accountKey || '')) return;
+      try { localStorage.setItem(loginAliasStorageKey(identifier), accountKey); } catch (_) { }
+    };
+    const readLoginCooldown = identifier => {
+      const key = getLoginCooldownStorageKey(identifier);
+      if (!key) return null;
+      try {
+        const record = JSON.parse(localStorage.getItem(key) || 'null');
+        const until = Number(record?.until || 0);
+        if (until > Date.now()) return { key, until };
+        if (record) localStorage.removeItem(key);
+      } catch (_) { }
+      return null;
+    };
+    const saveLoginCooldown = (identifier, seconds, accountKey) => {
+      rememberLoginAccountKey(identifier, accountKey);
+      const key = getLoginCooldownStorageKey(identifier);
+      if (!key) return;
+      const safeSeconds = Math.max(1, Math.min(60, Math.ceil(Number(seconds) || 60)));
+      try { localStorage.setItem(key, JSON.stringify({ until: Date.now() + safeSeconds * 1000 })); } catch (_) { }
+    };
+    const clearLoginCooldown = identifier => {
+      const key = getLoginCooldownStorageKey(identifier);
+      try {
+        if (key) localStorage.removeItem(key);
+        localStorage.removeItem(`${LOGIN_COOLDOWN_PREFIX}${encodeURIComponent(`identifier:${normalizeLoginIdentifier(identifier)}`)}`);
+      } catch (_) { }
+    };
+    const refreshLoginCooldownUI = () => {
+      if (loginCooldownTimer) window.clearInterval(loginCooldownTimer);
+      loginCooldownTimer = null;
+      const identifier = normalizeLoginIdentifier(usernameInput?.value);
+      const cooldown = readLoginCooldown(identifier);
+      if (!cooldown) {
+        if (!loginSubmitting && loginButton) {
+          loginButton.disabled = false;
+          loginButton.textContent = defaultLoginButtonText;
+        }
+        return;
+      }
+      const render = () => {
+        if (normalizeLoginIdentifier(usernameInput?.value) !== identifier) {
+          if (loginCooldownTimer) window.clearInterval(loginCooldownTimer);
+          loginCooldownTimer = null;
+          refreshLoginCooldownUI();
+          return;
+        }
+        const remaining = Math.max(0, Math.ceil((cooldown.until - Date.now()) / 1000));
+        if (remaining <= 0) {
+          try { localStorage.removeItem(cooldown.key); } catch (_) { }
+          if (loginCooldownTimer) window.clearInterval(loginCooldownTimer);
+          loginCooldownTimer = null;
+          if (!loginSubmitting && loginButton) {
+            loginButton.disabled = false;
+            loginButton.textContent = defaultLoginButtonText;
+          }
+          hideError();
+          return;
+        }
+        if (!loginSubmitting && loginButton) {
+          loginButton.disabled = true;
+          loginButton.textContent = `Try again in ${remaining}s`;
+        }
+        showError(`Too many failed login attempts for this account. Try again in ${remaining} seconds.`);
+      };
+      render();
+      loginCooldownTimer = window.setInterval(render, 1000);
+    };
+    let lastLoginIdentifier = normalizeLoginIdentifier(usernameInput?.value);
+    usernameInput?.addEventListener('input', () => {
+      const nextIdentifier = normalizeLoginIdentifier(usernameInput.value);
+      if (nextIdentifier !== lastLoginIdentifier) {
+        // Never leave Account A's cooldown warning visible after the user
+        // switches the login form to Account B.
+        hideError();
+        lastLoginIdentifier = nextIdentifier;
+      }
+      refreshLoginCooldownUI();
+    });
+    window.addEventListener('storage', event => {
+      if (event.key && (event.key.startsWith(LOGIN_COOLDOWN_PREFIX) || event.key.startsWith(LOGIN_COOLDOWN_ALIAS_PREFIX))) {
+        refreshLoginCooldownUI();
+      }
+    });
+    refreshLoginCooldownUI();
+
     const finishSignIn = user => {
+      markTabNavigationIntent();
       setSession(user);
-      location.href = user.must_change_password ? 'change-password.html' : (user.home || homeByRole[user.role] || 'login.html');
+      location.replace(user.must_change_password ? 'change-password.html' : (homeByRole[user.role] || 'login.html'));
     };
 
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
+      const identifier = normalizeLoginIdentifier(usernameInput?.value);
+      const activeCooldown = readLoginCooldown(identifier);
+      if (activeCooldown) {
+        refreshLoginCooldownUI();
+        return;
+      }
       hideError();
-      const button = form.querySelector('[type="submit"]');
+      loginSubmitting = true;
+      const button = loginButton;
       if (button) { button.disabled = true; button.textContent = 'Checking…'; }
       try {
-        const result = await api('/api/auth/login', {
-          method: 'POST', body: JSON.stringify({
-            username: document.getElementById('username').value.trim(),
-            password: document.getElementById('password').value,
-            device_token: getDeviceToken()
-          })
-        });
+        const credentials = {
+          username: usernameInput.value.trim(),
+          password: document.getElementById('password').value,
+          device_token: getDeviceToken()
+        };
+        let result;
+        try {
+          result = await api('/api/auth/login', {
+            method: 'POST', body: JSON.stringify(credentials)
+          });
+        } catch (loginError) {
+          if (loginError.accountKey) rememberLoginAccountKey(identifier, loginError.accountKey);
+          if (loginError.status !== 409) throw loginError;
+          const takeOver = await confirmDialog(
+            'This account still has an active session. If its previous tab was closed, or you need to move this account to this tab, take over the session? The other session will remain active until you finish two-factor verification.',
+            'Take over existing session'
+          );
+          if (!takeOver) throw loginError;
+          result = await api('/api/auth/login', {
+            method: 'POST', body: JSON.stringify({ ...credentials, takeover: true })
+          });
+        }
+        // The backend clears this account's failure counter as soon as the
+        // password is valid. Clear the matching, account-scoped UI countdown too.
+        clearLoginCooldown(identifier);
         if (result.requires_2fa || result.requires_2fa_setup) {
           form.hidden = true;
           panel.hidden = false;
@@ -657,8 +872,17 @@
           finishSignIn(result);
         }
       } catch (e) {
-        showError(e.message || 'The email or password is incorrect.');
-      } finally { if (button) { button.disabled = false; button.textContent = 'Continue →'; } }
+        if (e.accountKey) rememberLoginAccountKey(identifier, e.accountKey);
+        if (e.status === 429) {
+          saveLoginCooldown(identifier, e.retryAfter || 60, e.accountKey || '');
+          refreshLoginCooldownUI();
+        } else {
+          showError(e.message || 'The email or password is incorrect.');
+        }
+      } finally {
+        loginSubmitting = false;
+        refreshLoginCooldownUI();
+      }
     });
 
     verifyButton.addEventListener('click', async () => {
@@ -685,21 +909,32 @@
     // An already authenticated browser can go directly to its role dashboard.
     try {
       const user = await api('/api/auth/me');
+      markTabNavigationIntent();
       setSession(user);
       location.replace(user.must_change_password ? 'change-password.html' : (homeByRole[user.role] || 'login.html'));
-    } catch (_) { clearSession(); }
+    } catch (_) {
+      // Ensure a previous same-tab server lock is actually released before the
+      // login form is used again; this is especially important after 401 redirects.
+      await revokeCurrentTabSession();
+      clearSession();
+    }
   }
   function profileAndGuard() {
     const role = currentUser.role, page = file;
     // The old per-role permission dashboards are intentionally removed from the user-facing product.
     if (['role-user.html', 'role-agent.html'].includes(page)) {
+      markTabNavigationIntent();
       location.replace(homeByRole[role] || 'login.html'); return false;
     }
     document.querySelectorAll('a[href="role-user.html"],a[href="role-agent.html"]').forEach(a => a.remove());
     document.querySelectorAll('.item').forEach(item => { if (/my permissions|view your permission details/i.test(item.textContent)) item.remove(); });
     document.querySelectorAll('a,button').forEach(el => { if (/my permissions/i.test(el.textContent || '')) el.remove(); });
-    if (currentUser.must_change_password && page !== 'change-password.html') { location.replace('change-password.html'); return false; }
+    if (currentUser.must_change_password && page !== 'change-password.html') {
+      markTabNavigationIntent();
+      location.replace('change-password.html'); return false;
+    }
     if (allowedByRole[role] && !allowedByRole[role].includes(page)) {
+      markTabNavigationIntent();
       location.replace(`${homeByRole[role]}?denied=${encodeURIComponent(page)}`); return false;
     }
     configureRoleNavigation(role);
@@ -714,51 +949,73 @@
     document.querySelectorAll('[data-customer-name]').forEach(el => { if (el.matches('input,textarea')) el.value = currentUser.fullname; else el.textContent = currentUser.fullname; });
     document.querySelectorAll('[data-customer-email]').forEach(el => { if (el.matches('input,textarea')) el.value = currentUser.email; else el.textContent = currentUser.email; });
     document.querySelectorAll('[data-customer-avatar]').forEach(el => el.textContent = currentUser.fullname.split(/\s+/).map(x => x[0]).join('').slice(0, 2).toUpperCase());
-    const profile = document.querySelector('.sidebar-bottom');
-    if (profile) {
-      const avatar = profile.querySelector('.avatar'); if (avatar) avatar.textContent = currentUser.fullname.split(/\s+/).map(x => x[0]).join('').slice(0, 2).toUpperCase();
-      const strong = profile.querySelector('strong'); if (strong) strong.textContent = currentUser.fullname;
-      const small = profile.querySelector('small'); if (small) small.textContent = currentUser.email;
-    }
-    if (!document.body.dataset.logoutHandlerInstalled) {
-      document.body.dataset.logoutHandlerInstalled = '1';
-      document.addEventListener('click', async ev => { const el = ev.target.closest('[data-logout]'); if (!el) return; ev.preventDefault(); try { await api('/api/auth/logout', { method: 'POST' }); } catch (_) { } clearSession(); location.href = 'login.html'; });
-    }
-    if (!document.body.dataset.selfTwoFactorResetHandlerInstalled) {
-      document.body.dataset.selfTwoFactorResetHandlerInstalled = '1';
-      document.addEventListener('click', async ev => {
-        const button = ev.target.closest('[data-reset-my-2fa]');
-        if (!button) return;
-        const confirmed = await confirmDialog(
-          'This clears your current authenticator secret, disables 2FA, revokes your sessions, and signs you out. Your next login will show a new QR code.',
-          'Reset my two-factor authentication'
-        );
-        if (!confirmed) return;
-        const currentPassword = await requestPasswordDialog(
-          'Enter your current Golden Pride password to confirm this security change.'
-        );
-        if (!currentPassword) return;
-        button.disabled = true;
-        try {
-          const result = await api('/api/auth/2fa/reset', {
-            method: 'POST',
-            body: JSON.stringify({ current_password: currentPassword })
-          });
-          toast(result.message);
-          clearSession();
-          location.replace('login.html?two-factor-reset=1');
-        } catch (error) {
-          toast(error.message, 'error');
-        } finally {
-          if (button.isConnected) button.disabled = false;
-        }
-      });
-    }
+    installSidebarActionHandlers();
     document.querySelectorAll('a[href="dashboard.html"]').forEach(a => a.setAttribute('href', homeByRole[role] || 'dashboard.html'));
     const denied = params.get('denied');
     if (denied) { const box = document.getElementById('access-notice'); if (box) { box.className = 'access-callout'; box.textContent = `Access restricted: your ${role} role does not have permission to open ${denied}.`; } }
     return true;
   }
+
+  function installSidebarActionHandlers() {
+    if (document.body.dataset.gpSidebarActionsBound === '1') return;
+    document.body.dataset.gpSidebarActionsBound = '1';
+
+    document.addEventListener('click', async event => {
+      const signOut = event.target.closest('[data-logout]');
+      if (signOut) {
+        event.preventDefault();
+        signOut.setAttribute('aria-busy', 'true');
+        try {
+          await api('/api/auth/logout', { method: 'POST' });
+        } catch (_) {
+          await revokeCurrentTabSession();
+        }
+        clearSession();
+        markTabNavigationIntent();
+        location.replace('login.html');
+        return;
+      }
+
+      const resetDevice = event.target.closest('[data-reset-my-device]');
+      if (resetDevice) {
+        event.preventDefault();
+        if (resetDevice.disabled || resetDevice.dataset.gpResetBusy === '1') return;
+        const confirmed = await confirmDialog(
+          'This removes the authorized browser-device binding for your account and signs out all your active sessions. Your password and authenticator enrollment will remain unchanged.',
+          'Reset my authorized device'
+        );
+        if (!confirmed) return;
+        const currentPassword = await requestPasswordDialog(
+          'Enter your current Golden Pride password to confirm this device reset.'
+        );
+        if (!currentPassword) return;
+        resetDevice.disabled = true;
+        resetDevice.dataset.gpResetBusy = '1';
+        try {
+          const result = await api('/api/auth/device/reset', {
+            method: 'POST',
+            body: JSON.stringify({ current_password: currentPassword })
+          });
+          toast(result.message || 'Your authorized device was reset. Please sign in again.');
+          clearSession();
+          location.replace('login.html?device-reset=1');
+        } catch (error) {
+          toast(error.message || 'Could not reset this device.', 'error');
+          resetDevice.disabled = false;
+          delete resetDevice.dataset.gpResetBusy;
+        }
+        return;
+      }
+
+      const resetTwoFactor = event.target.closest('[data-reset-my-2fa]');
+      if (resetTwoFactor) {
+        event.preventDefault();
+        if (resetTwoFactor.disabled || resetTwoFactor.dataset.gpResetBusy === '1') return;
+        await resetCurrentUserTwoFactor(resetTwoFactor);
+      }
+    });
+  }
+
   function configureRoleNavigation(role) {
     const nav = document.querySelector('.sidebar .nav');
     if (!nav || role === 'admin') {
@@ -889,46 +1146,117 @@
     window.setInterval(loadNotifications, 30000);
   }
 
+  async function resetCurrentUserTwoFactor(button) {
+    if (!button || button.disabled || button.dataset.gpResetBusy === '1') return;
+    const confirmed = await confirmDialog(
+      'This clears your current authenticator secret, disables 2FA, revokes your active sessions, and signs you out. Your next login will show a new QR code.',
+      'Reset my two-factor authentication'
+    );
+    if (!confirmed) return;
+
+    const currentPassword = await requestPasswordDialog(
+      'Enter your current Golden Pride password to confirm this security change.',
+      'Reset my two-factor authentication',
+      'Reset 2FA'
+    );
+    if (!currentPassword) return;
+
+    button.disabled = true;
+    button.dataset.gpResetBusy = '1';
+    try {
+      const result = await api('/api/auth/2fa/reset', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: currentPassword })
+      });
+      clearSession();
+      markTabNavigationIntent();
+      location.replace('login.html?two-factor-reset=1');
+    } catch (error) {
+      toast(error.message || 'Could not reset two-factor authentication. Please try again.', 'error');
+      button.disabled = false;
+      delete button.dataset.gpResetBusy;
+    }
+  }
+
   function ensureSidebarProfile() {
-    const sidebar = document.querySelector('.sidebar'); if (!sidebar) return;
+    const sidebar = document.querySelector('.sidebar');
+    if (!sidebar) return;
+
     let profile = sidebar.querySelector('.sidebar-bottom');
-    if (!profile) { profile = document.createElement('div'); profile.className = 'sidebar-bottom'; sidebar.appendChild(profile); }
-    if (!profile.querySelector('[data-logout]')) {
-      const identity = document.createElement('div');
-      const name = document.createElement('strong'); name.dataset.customerName = ''; name.textContent = 'Signed-in user';
-      const email = document.createElement('small'); email.dataset.customerEmail = ''; email.textContent = '';
-      const logout = document.createElement('a'); logout.href = 'login.html'; logout.dataset.logout = ''; logout.className = 'logout-link'; logout.textContent = 'Sign out ↗';
-      identity.append(name, email, logout);
-      if (!profile.querySelector('.avatar')) { const avatar = document.createElement('div'); avatar.className = 'avatar'; avatar.dataset.customerAvatar = ''; avatar.textContent = 'GP'; profile.appendChild(avatar); }
-      profile.appendChild(identity);
+    if (!profile) {
+      profile = document.createElement('div');
+      profile.className = 'sidebar-bottom';
+      sidebar.appendChild(profile);
     }
-    // Existing dashboard templates already contain a sidebar profile. Add the
-    // self-service reset action to both existing and dynamically-created profiles.
-    const identity = profile.querySelector('[data-logout]')?.parentElement;
-    let reset2fa = profile.querySelector('[data-reset-my-2fa]');
-    if (!reset2fa && identity) {
-      reset2fa = document.createElement('button');
-      reset2fa.type = 'button';
-      reset2fa.className = 'logout-link gp-self-reset-2fa';
-      reset2fa.dataset.resetMy2fa = '';
-      reset2fa.textContent = 'Reset 2FA';
-      reset2fa.style.background = 'transparent';
-      reset2fa.style.border = '0';
-      reset2fa.style.padding = '0';
-      reset2fa.style.cursor = 'pointer';
-      reset2fa.style.textAlign = 'left';
-      reset2fa.style.fontFamily = 'inherit';
-      identity.insertBefore(reset2fa, profile.querySelector('[data-logout]'));
-    }
-    if (reset2fa) {
-      reset2fa.hidden = !(currentUser?.two_factor_enabled && currentUser?.two_factor_verified);
-      reset2fa.style.background = 'transparent';
-      reset2fa.style.border = '0';
-      reset2fa.style.padding = '0';
-      reset2fa.style.cursor = 'pointer';
-      reset2fa.style.textAlign = 'left';
-      reset2fa.style.fontFamily = 'inherit';
-    }
+
+    // Always rebuild this small component from the authenticated /api/auth/me
+    // response. Never trust a page-specific or cached demo identity in HTML or
+    // browser storage. This also removes every legacy "System Administrator"
+    // + single Sign Out footer layout on pages that have not been refreshed.
+    const fullname = String(currentUser?.fullname || 'Signed-in user');
+    const emailAddress = String(currentUser?.email || '');
+    const role = String(currentUser?.role || '').toUpperCase();
+    const initials = fullname.split(/\s+/).filter(Boolean).map(part => part[0]).join('').slice(0, 2).toUpperCase() || 'GP';
+
+    const avatar = document.createElement('div');
+    avatar.className = 'avatar';
+    avatar.dataset.customerAvatar = '';
+    avatar.textContent = initials;
+    avatar.setAttribute('aria-hidden', 'true');
+
+    const identity = document.createElement('div');
+    identity.className = 'gp-sidebar-identity';
+
+    const email = document.createElement('strong');
+    email.className = 'gp-sidebar-account-email';
+    email.dataset.sidebarAccountEmail = '';
+    email.textContent = emailAddress || 'Signed-in account';
+    email.title = emailAddress;
+
+    const name = document.createElement('small');
+    name.className = 'gp-sidebar-account-name';
+    name.dataset.sidebarAccountName = '';
+    name.textContent = role ? `${fullname} · ${role}` : fullname;
+
+    const actions = document.createElement('div');
+    actions.className = 'gp-sidebar-actions';
+
+    const resetDevice = document.createElement('button');
+    resetDevice.type = 'button';
+    resetDevice.className = 'logout-link gp-sidebar-action';
+    resetDevice.dataset.resetMyDevice = '';
+    resetDevice.textContent = 'Reset My Device';
+    resetDevice.setAttribute('aria-label', 'Reset my authorized device');
+    resetDevice.disabled = Boolean(currentUser?.must_change_password);
+    resetDevice.title = resetDevice.disabled
+      ? 'Change your temporary password before using account security actions.'
+      : 'Remove this account’s authorized browser device.';
+
+    const resetTwoFactor = document.createElement('button');
+    resetTwoFactor.type = 'button';
+    resetTwoFactor.className = 'logout-link gp-sidebar-action';
+    // Keep the attribute name identical to the delegated click selector below.
+    // `dataset.resetMy2fa` serializes as data-reset-my2fa (without the second
+    // hyphen), so the selector [data-reset-my-2fa] never matched the button.
+    resetTwoFactor.setAttribute('data-reset-my-2fa', '');
+    resetTwoFactor.textContent = 'Reset 2FA';
+    resetTwoFactor.setAttribute('aria-label', 'Reset my two-factor authentication');
+    // Reset 2FA remains available even when a temporary password change is
+    // pending. The endpoint still requires the current password and only resets
+    // authenticator enrollment; it never changes or bypasses the password flag.
+    resetTwoFactor.disabled = false;
+    resetTwoFactor.title = 'Clear this account’s authenticator enrollment. Current password required.';
+
+    const signOut = document.createElement('a');
+    signOut.href = 'login.html';
+    signOut.className = 'logout-link gp-sidebar-action';
+    signOut.dataset.logout = '';
+    signOut.textContent = 'Sign Out ↗';
+
+    actions.append(resetDevice, resetTwoFactor, signOut);
+    identity.append(email, name, actions);
+    profile.replaceChildren(avatar, identity);
+    profile.dataset.gpSidebarProfileReady = '1';
   }
 
   async function loadLookups() {
@@ -3573,11 +3901,18 @@
   async function initPage() {
     let user;
     try { user = await api('/api/auth/me'); }
-    catch (_) { clearSession(); location.replace('login.html'); return; }
+    catch (_) {
+      await revokeCurrentTabSession();
+      clearSession();
+      markTabNavigationIntent();
+      location.replace('login.html');
+      return;
+    }
     setSession(user);
     // dashboard.html is the retired prototype page; route users to their live,
     // role-specific dashboard instead of displaying its former sample figures.
     if (file === 'dashboard.html') {
+      markTabNavigationIntent();
       location.replace(homeByRole[user.role] || 'login.html');
       return;
     }
