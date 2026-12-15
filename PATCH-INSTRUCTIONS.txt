@@ -1,0 +1,72 @@
+GOLDEN PRIDE TICKETING SYSTEM — COMBINED PATCH
+================================================
+
+File-only patch for the existing golden_pride_ticket_system folder.
+It combines the earlier ticket-system changes with the latest Contacts, action
+buttons, Customer Portal, and sidebar FOUC fixes. It is NOT a replacement folder.
+
+INSTALL
+-------
+1. Back up your existing project folder.
+2. Open the existing golden_pride_ticket_system folder.
+3. Extract this ZIP directly into that folder (not into a nested folder).
+4. Allow matching files to be replaced and allow the two new HTML pages to be added.
+5. Keep your existing .env, .venv, .git, PostgreSQL database, and upload directories.
+6. Restart the app using your normal startup method.
+
+This is a cumulative patch against the supplied main 11.0.zip source and can also
+be applied over the earlier Golden Pride patch. It writes only changed/new source
+files. The .gitignore file is intentionally omitted to preserve local custom rules.
+
+FILE SUMMARY
+------------
+HTML files (39):
+  add-asset.html
+  add-contact.html
+  add-contract.html
+  add-customer.html
+  add-project.html
+  add-request-type.html
+  add-support-plan.html
+  add-team.html
+  add-ticket.html
+  add-user.html
+  admin-dashboard.html
+  agent-dashboard.html
+  asset-detail.html
+  assets.html
+  audit-log.html
+  change-password.html
+  contacts.html
+  contracts.html
+  customer-detail.html
+  customers.html
+  dashboard.html
+  email-notifications.html
+  my-tickets.html
+  project-detail.html
+  projects.html
+  record-detail.html
+  role-user.html
+  roles-access.html
+  service-catalog.html
+  support-plans.html
+  teams.html
+  ticket-detail.html
+  tickets.html
+  user-assets.html
+  user-create-ticket.html
+  user-dashboard.html
+  user-service-catalog.html
+  user-ticket-detail.html
+  users.html
+
+CSS files (1):
+  css/style.css
+
+JavaScript files (1):
+  js/app.js
+
+Python files (2):
+  main.py
+  tests/test_role_access_and_links.py

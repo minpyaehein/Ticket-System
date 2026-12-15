@@ -3256,3 +3256,99 @@ select[multiple].select {
 .dashboard-month-column .dashboard-day-stack {
     width: min(34px, 75%);
 }
+
+/* FastAPI renders the cached role's menu before first paint. Keep the default
+   sidebar hidden only when no authenticated role is cached or verified. */
+.sidebar > .nav { visibility: hidden; }
+.sidebar > .nav.gp-nav-cached,
+body.gp-auth-ready .sidebar > .nav { visibility: visible; }
+.sidebar .sidebar-bottom { visibility: hidden; }
+.sidebar .sidebar-bottom.gp-profile-cached,
+body.gp-auth-ready .sidebar .sidebar-bottom { visibility: visible; }
+
+/* Do not paint Admin mutation shortcuts until the role is known. A verified
+   Admin role re-enables them; Agent and Customer views stay read-only. */
+html:not(.gp-role-admin) a[href^="add-"] { display: none !important; }
+
+/* Shared compact navigation metrics for Admin, Agent and Customer workspaces. */
+.sidebar .nav {
+    gap: 3px;
+    padding: 8px 0 12px;
+}
+.sidebar .nav a {
+    box-sizing: border-box;
+    min-height: 34px;
+    padding: 7px 12px;
+    margin: 0;
+    gap: 8px;
+    line-height: 1.2;
+    font-size: 12px;
+}
+.sidebar .nav-icon {
+    width: 18px;
+    flex: 0 0 18px;
+    line-height: 1;
+    text-align: center;
+}
+.btn.btn-view {
+    color: #334155;
+    border-color: #cbd5e1;
+    background: #f8fafc;
+}
+.btn.btn-view:hover { background: #eef2f7; }
+.btn.btn-activate {
+    color: #15803d;
+    border-color: #bbf7d0;
+    background: #dcfce7;
+}
+.btn.btn-deactivate {
+    color: #b91c1c;
+    border-color: #fecaca;
+    background: #fee2e2;
+}
+.btn.btn-activate:hover { background: #bbf7d0; }
+.btn.btn-deactivate:hover { background: #fecaca; }
+.gp-contact-summary { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.gp-contact-summary-chip {
+    display: inline-flex; align-items: center; max-width: 100%; padding: 3px 7px;
+    border: 1px solid #e2e8f0; border-radius: 999px; background: #f8fafc;
+    color: #475569; font-size: 10px; line-height: 1.35; white-space: normal;
+}
+.gp-record-detail-grid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px;
+}
+.gp-record-detail-field {
+    min-width: 0; padding: 12px 14px; border: 1px solid var(--line);
+    border-radius: 10px; background: #fff; display: flex; flex-direction: column; gap: 6px;
+}
+.gp-record-detail-field span { color: var(--muted); font-size: 10px; font-weight: 800; text-transform: uppercase; letter-spacing: .04em; }
+.gp-record-detail-field strong { color: var(--ink); font-size: 13px; font-weight: 600; overflow-wrap: anywhere; white-space: pre-wrap; }
+.gp-contact-group-heading td {
+    background: #f5f7fb;
+    color: #31415c;
+    padding-top: 11px;
+    padding-bottom: 11px;
+}
+.gp-contact-group-heading .sub-cell { float: right; }
+
+@media (max-width: 700px) { .gp-record-detail-grid { grid-template-columns: minmax(0, 1fr); } }
+
+
+/* Activate/Deactivate are neutral actions; record state belongs in the STATUS badge. */
+.btn.btn-activate,
+.btn.btn-deactivate {
+    background: #ffffff !important;
+    color: #334155 !important;
+    border: 1px solid #d7dee8 !important;
+    box-shadow: none !important;
+}
+.btn.btn-activate:hover,
+.btn.btn-deactivate:hover {
+    background: #f3f6fa !important;
+    color: #1f2937 !important;
+    border-color: #c5ceda !important;
+}
+
+/* SLA target timestamps and live countdowns */
+.gp-sla-target-value { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; }
+.gp-sla-target-value .sub-cell { display: block; }

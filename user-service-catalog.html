@@ -5,7 +5,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Service Catalog | Golden Pride</title>
-  <link rel="stylesheet" href="css/style.css?v=20261210-sidebar-unified-1">
+  <link rel="stylesheet" href="css/style.css?v=20261211-contacts-actions-fouc-2">
+  <script>
+    (function () {
+      try {
+        var role = sessionStorage.getItem('gpRole');
+        if (role === 'admin' || role === 'agent' || role === 'customer') {
+          document.documentElement.classList.add('gp-role-' + role);
+        }
+      } catch (_) {}
+    })();
+  </script>
 </head>
 
 <body>
@@ -16,7 +26,6 @@
 
       <nav class="nav"><a href="user-dashboard.html"><span class="nav-icon">▦</span><span>Dashboard</span></a><a
           href="my-tickets.html"><span class="nav-icon">▤</span><span>My Tickets</span></a><a
-          href="user-create-ticket.html"><span class="nav-icon">＋</span><span>New Request</span></a><a
           href="user-service-catalog.html" class="active"><span class="nav-icon">☷</span><span>Service
             Catalog</span></a><a href="user-assets.html"><span class="nav-icon">▧</span><span>My Assets</span></a></nav>
       <div class="sidebar-bottom gp-sidebar-profile" data-gp-sidebar-profile>
@@ -25,13 +34,33 @@
           <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
           <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
           <div class="gp-sidebar-actions">
-            <button type="button" class="logout-link gp-sidebar-action" data-reset-my-device>Reset My Device</button>
+            
             <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
             <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
           </div>
         </div>
       </div>
     </aside>
+    <script data-gp-cached-profile-bootstrap>
+      (function () {
+        try {
+          var role = sessionStorage.getItem('gpRole');
+          var email = sessionStorage.getItem('gpEmail') || '';
+          var name = sessionStorage.getItem('gpName') || '';
+          if (!['admin', 'agent', 'customer'].includes(role) || !email) return;
+          var profile = document.querySelector('[data-gp-sidebar-profile]');
+          if (!profile) return;
+          var emailNode = profile.querySelector('[data-sidebar-account-email]');
+          var nameNode = profile.querySelector('[data-sidebar-account-name]');
+          var avatar = profile.querySelector('[data-customer-avatar]');
+          if (emailNode) { emailNode.textContent = email; emailNode.title = email; }
+          if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
+          if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
+          profile.classList.add('gp-profile-cached');
+        } catch (_) {}
+      })();
+    </script>
+
     <main class="main">
       <header class="topbar">
         <div>
@@ -102,7 +131,7 @@
 
     </main>
   </div>
-  <script src="js/app.js?v=20261210-sidebar-unified-1" defer></script>
+  <script src="js/app.js?v=20261214-customer-active-contacts-ticket-ui-1" defer></script>
 </body>
 
 </html>

@@ -4,9 +4,11 @@ import asyncio
 import base64
 import binascii
 import hashlib
+import html
 import hmac
 import json
 import logging
+import mimetypes
 import os
 import re
 import secrets
@@ -15,12 +17,14 @@ import socket
 import ssl
 import struct
 import time as _time
+import uuid
+import unicodedata
 from collections.abc import Generator
 from datetime import UTC, date, datetime, time, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 from zoneinfo import ZoneInfo
 
 import qrcode  # type: ignore[import-untyped]
@@ -293,6 +297,9 @@ class User(Base):
     role: Mapped[str] = mapped_column(
         String(40), default="customer", nullable=False, index=True
     )
+    customer_id: Mapped[int | None] = mapped_column(
+        ForeignKey("customers.customer_id", ondelete="SET NULL"), index=True
+    )
     team_id: Mapped[int | None] = mapped_column(
         ForeignKey("teams.team_id", ondelete="SET NULL"), index=True
     )
@@ -352,7 +359,9 @@ class AuthChallenge(Base):
     mode: Mapped[str] = mapped_column(String(20), nullable=False)
     boot_id: Mapped[str] = mapped_column(String(100), nullable=False)
     attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
-    takeover_requested: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    takeover_requested: Mapped[bool] = mapped_column(
+        Boolean, default=False, nullable=False
+    )
     expires_at: Mapped[datetime] = mapped_column(DateTime, nullable=False, index=True)
     created_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
 
@@ -467,7 +476,7 @@ class Ticket(Base):
     assigned: Mapped[str | None] = mapped_column(String(160))
     date: Mapped[date] = mapped_column(Date, default=date.today, nullable=False)
     due_date: Mapped[DataType | None] = mapped_column(Date)
-    attachment_reference: Mapped[str | None] = mapped_column(String(500))
+    attachment_reference: Mapped[str | None] = mapped_column(Text)
     created_by_id: Mapped[int | None] = mapped_column(
         ForeignKey("users.user_id", ondelete="SET NULL")
     )
@@ -633,14 +642,6 @@ class ChangePasswordBody(BaseModel):
     new_password: str = Field(min_length=10, max_length=300)
 
 
-class TwoFactorResetBody(BaseModel):
-    current_password: str = Field(min_length=1, max_length=300)
-
-
-class DeviceResetBody(BaseModel):
-    current_password: str = Field(min_length=1, max_length=300)
-
-
 class EmailSettingsBody(BaseModel):
     smtp_host: str = ""
     smtp_port: int = 587
@@ -693,15 +694,18 @@ async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResp
 
 @app.middleware("http")
 async def prevent_stale_page_and_api_cache(request: Request, call_next):
-    (
-        "A refresh must read the committed database state, not a cached "
-        "page/API response."
-    )
+    # Ticket uploads live below BASE_DIR for reliable app-user write access, but
+    # they must only be served through the authorization-checked API endpoint.
+    if request.url.path == "/.private_uploads" or request.url.path.startswith(
+        "/.private_uploads/"
+    ):
+        return Response(status_code=404)
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
     response.headers["Pragma"] = "no-cache"
     response.headers["Expires"] = "0"
     return response
+
 
 
 # ---------- Authentication, sessions, serialization ----------
@@ -815,10 +819,7 @@ def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
             detail="Your sign-in verification has expired. Please sign in again.",
         )
     now = datetime.utcnow()
-    if (
-        challenge.expires_at <= now
-        or challenge.mode not in {"setup", "verify"}
-    ):
+    if challenge.expires_at <= now or challenge.mode not in {"setup", "verify"}:
         db.delete(challenge)
         db.commit()
         raise HTTPException(
@@ -837,18 +838,6 @@ def _pending_auth_user(request: Request, db: Session) -> tuple[User, str, str]:
             status_code=401,
             detail=(
                 "Your authenticator enrollment was reset or changed. "
-                "Please sign in again."
-            ),
-        )
-    if user.device_token_hash and not hmac.compare_digest(
-        user.device_token_hash, challenge.device_token_hash
-    ):
-        db.delete(challenge)
-        db.commit()
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "This account's authorized device changed during sign-in. "
                 "Please sign in again."
             ),
         )
@@ -907,64 +896,13 @@ def _expire_idle_user_sessions(
         )
         heartbeat_expired = bool(
             heartbeat_at is None
-            or now - heartbeat_at
-            >= timedelta(seconds=SESSION_HEARTBEAT_STALE_SECONDS)
+            or now - heartbeat_at >= timedelta(seconds=SESSION_HEARTBEAT_STALE_SECONDS)
         )
-        if (
-            not auth_session.tab_id_hash
-            or close_mark_expired
-            or heartbeat_expired
-        ):
+        if not auth_session.tab_id_hash or close_mark_expired or heartbeat_expired:
             auth_session.revoked_at = now
         else:
             active.append(auth_session)
     return active
-
-
-def _reject_duplicate_account_login(
-    request: Request, db: Session, user: User, tab_hash: str
-) -> None:
-    """Reject another live account session without disturbing its owning tab."""
-    now = datetime.utcnow()
-    sessions = db.scalars(
-        select(AuthSession)
-        .where(
-            AuthSession.user_id == user.user_id,
-            AuthSession.revoked_at.is_(None),
-        )
-        .with_for_update()
-    ).all()
-    active = _expire_idle_user_sessions(db, list(sessions), now)
-    conflicts = [
-        auth_session
-        for auth_session in active
-        if not auth_session.tab_id_hash
-        or not hmac.compare_digest(auth_session.tab_id_hash, tab_hash)
-    ]
-    if conflicts:
-        log_action(
-            db,
-            None,
-            "LOGIN_BLOCKED_CONCURRENT_SESSION",
-            "Authentication",
-            (
-                f"Blocked a duplicate sign-in attempt for {user.email}; "
-                "an existing tab remains active"
-            ),
-            request=request,
-            entity_id=user.user_id,
-            entity_label=user.email,
-        )
-        db.commit()
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This account is already active in another tab or session. "
-                "Sign out from the other session before signing in here."
-            ),
-        )
-    if sessions:
-        db.commit()
 
 
 def _issue_authenticated_session(
@@ -973,27 +911,17 @@ def _issue_authenticated_session(
     now = datetime.utcnow()
     tab_id_hash = _request_tab_id_hash(request)
 
-    # Serialize same-account concurrent sign-ins. The first tab keeps its session;
-    # a racing second tab receives HTTP 409 and cannot silently revoke the first.
-    locked_state = db.execute(
-        select(User.device_token_hash, User.active)
+    # Serialize same-account logins. The newest tab revokes every older tab only
+    # after completing 2FA, so a password-only attempt cannot interrupt a session.
+    locked_user = db.scalar(
+        select(User)
         .where(User.user_id == user.user_id)
         .with_for_update()
-    ).one_or_none()
-    if not locked_state or not locked_state.active:
+        .execution_options(populate_existing=True)
+    )
+    if locked_user is None or not locked_user.active:
         raise HTTPException(status_code=401, detail="This account is no longer active.")
-    registered_device_hash = locked_state.device_token_hash
-    if registered_device_hash is None:
-        user.device_token_hash = device_hash
-        user.device_registered_at = now
-    elif not hmac.compare_digest(registered_device_hash, device_hash):
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "This account is registered to another device. "
-                "Contact an administrator."
-            ),
-        )
+    user = locked_user
 
     challenge = db.get(AuthChallenge, tab_id_hash)
     if (
@@ -1015,48 +943,11 @@ def _issue_authenticated_session(
         )
         .with_for_update()
     ).all()
-    active_sessions = _expire_idle_user_sessions(db, list(existing_sessions), now)
-    if challenge.takeover_requested:
-        # Do not interrupt the original session merely because a password was
-        # entered. Revoke it only after the new tab completes the required 2FA.
-        for auth_session in active_sessions:
-            auth_session.revoked_at = now
-        active_sessions = []
-
-    other_tab_sessions = [
-        auth_session
-        for auth_session in active_sessions
-        if not auth_session.tab_id_hash
-        or not hmac.compare_digest(auth_session.tab_id_hash, tab_id_hash)
-    ]
-    if other_tab_sessions:
-        log_action(
-            db,
-            None,
-            "LOGIN_BLOCKED_CONCURRENT_SESSION",
-            "Authentication",
-            (
-                f"Blocked a concurrent 2FA completion for {user.email}; "
-                "existing session preserved"
-            ),
-            request=request,
-            entity_id=user.user_id,
-            entity_label=user.email,
-        )
-        db.commit()
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                "This account is already active in another tab or session. "
-                "The original session remains signed in."
-            ),
-        )
-
-    # A fresh authentication in the same tab can replace its prior session only
-    # after successful 2FA. Also revoke that tab's former account session so a user
-    # switching accounts in one tab does not leave an orphaned active session.
-    for auth_session in active_sessions:
+    # Latest verified login wins across tabs and browsers. Old tabs receive 401
+    # on their next API call/heartbeat because their server sessions are revoked.
+    for auth_session in existing_sessions:
         auth_session.revoked_at = now
+
     same_tab_sessions = db.scalars(
         select(AuthSession)
         .where(
@@ -1125,9 +1016,11 @@ def _revoke_all_active_auth_state(db: Session) -> tuple[int, int]:
     authenticator secrets. It is used only for a service restart/recovery event.
     """
     now = datetime.utcnow()
-    session_count = db.query(AuthSession).filter(
-        AuthSession.revoked_at.is_(None)
-    ).update({"revoked_at": now}, synchronize_session=False)
+    session_count = (
+        db.query(AuthSession)
+        .filter(AuthSession.revoked_at.is_(None))
+        .update({"revoked_at": now}, synchronize_session=False)
+    )
     challenge_count = db.query(AuthChallenge).delete(synchronize_session=False)
     return int(session_count or 0), int(challenge_count or 0)
 
@@ -1167,12 +1060,10 @@ def _recover_auth_sessions_after_upgrade_once(db: Session) -> bool:
 
 
 def _reset_user_two_factor_enrollment(db: Session, user: User) -> None:
-    """Clear 2FA for a User row already locked by the calling endpoint.
+    """Clear 2FA only for a User row locked by the Admin reset endpoint.
 
-    Both self-service and administrator reset routes acquire the row lock before
-    calling this helper. Avoid taking a second FOR UPDATE lock on the same row;
-    doing so is unnecessary and has caused inconsistent reset behavior across
-    database drivers and concurrent requests.
+    The caller acquires the row lock before invoking this helper. Login and OTP
+    verification must never reset an enrollment as an automatic recovery action.
     """
     user.two_factor_secret_enc = None
     user.two_factor_enabled = False
@@ -1210,14 +1101,7 @@ def _require_current_server_session(request: Request, db: Session) -> int:
             detail="This browser tab has no active sign-in. Please sign in again.",
         )
     session_user = db.get(User, int(auth_session.user_id))
-    if (
-        not session_user
-        or not session_user.active
-        or not session_user.device_token_hash
-        or not hmac.compare_digest(
-            auth_session.device_token_hash, session_user.device_token_hash
-        )
-    ):
+    if not session_user or not session_user.active:
         auth_session.revoked_at = datetime.utcnow()
         db.commit()
         raise HTTPException(
@@ -1275,10 +1159,6 @@ def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str
         "/api/auth/change-password",
         "/api/auth/activity",
         "/api/auth/logout",
-        # Allow an authenticated user to reset a forgotten/lost authenticator
-        # even while a temporary password change is pending. The 2FA-reset
-        # endpoint separately verifies the current password before mutation.
-        "/api/auth/2fa/reset",
     }:
         raise HTTPException(
             status_code=403,
@@ -1292,6 +1172,73 @@ def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str
 
 CURRENT_ACTOR_DEPENDENCY = Depends(get_actor)
 
+class TicketAttachmentUpload(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    content_type: str = Field(default="application/octet-stream", max_length=120)
+    content_base64: str = Field(min_length=1, max_length=14_000_000)
+
+
+@app.post("/api/ticket-attachments/upload")
+def upload_ticket_attachment(
+    payload: TicketAttachmentUpload,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, str]:
+    """Store one authenticated ticket attachment and return its static URL."""
+    if actor.get("role") not in {"admin", "customer"}:
+        raise HTTPException(status_code=403, detail="Only Admin and Customer users can upload ticket attachments.")
+    filename = Path(payload.filename.replace("\\", "/")).name
+    suffix = Path(filename).suffix.lower()
+    allowed_extensions = {
+        ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
+        ".pdf", ".txt", ".csv", ".doc", ".docx", ".xls", ".xlsx", ".zip",
+    }
+    if suffix not in allowed_extensions:
+        raise HTTPException(status_code=415, detail="This file type is not supported.")
+    try:
+        raw = base64.b64decode(payload.content_base64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise HTTPException(status_code=422, detail="The uploaded file data is invalid.") from exc
+    if not raw or len(raw) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Each attachment must be 10 MB or smaller.")
+    upload_dir = BASE_DIR / ".private_uploads" / "tickets"
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    safe_stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(filename).stem).strip("._-") or "attachment"
+    stored_name = f"{uuid.uuid4().hex}_{safe_stem[:80]}{suffix}"
+    destination = upload_dir / stored_name
+    destination.write_bytes(raw)
+    return {"url": f"/api/ticket-attachments/{stored_name}", "filename": filename}
+
+
+@app.get("/api/ticket-attachments/{filename}")
+def download_ticket_attachment(
+    filename: str,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> FileResponse:
+    """Serve a ticket attachment only to users allowed to view its ticket."""
+    safe_name = Path(filename).name
+    if safe_name != filename or not re.fullmatch(r"[a-f0-9]{32}_[A-Za-z0-9._-]+", safe_name):
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    path = BASE_DIR / ".private_uploads" / "tickets" / safe_name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Attachment not found.")
+    attachment_url = f"/api/ticket-attachments/{safe_name}"
+    ticket = db.scalar(
+        select(Ticket).where(Ticket.attachment_reference.contains(attachment_url)).limit(1)
+    )
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="Attachment is not linked to a ticket.")
+    role = str(actor.get("role") or "")
+    allowed = role == "admin"
+    if role == "customer":
+        allowed = ticket.customer_id == actor_customer_id(db, actor)
+    elif role == "agent":
+        allowed = _agent_can_access_ticket(db, ticket, actor)
+    if not allowed:
+        raise HTTPException(status_code=403, detail="You cannot access this ticket attachment.")
+    content_type = mimetypes.guess_type(safe_name)[0] or "application/octet-stream"
+    return FileResponse(path, media_type=content_type, filename=safe_name)
+
 
 def admin_only(actor: dict[str, Any]) -> None:
     if actor["role"] != "admin":
@@ -1301,10 +1248,9 @@ def admin_only(actor: dict[str, Any]) -> None:
 
 
 def actor_customer_id(db: Session, actor: dict[str, Any]) -> int | None:
-    customer = db.scalar(
-        select(Customer).where(func.lower(Customer.email) == actor["email"].lower())
-    )
-    return customer.customer_id if customer else None
+    """Return the company explicitly assigned to this Customer user account."""
+    user = db.get(User, int(actor.get("user_id") or 0))
+    return int(user.customer_id) if user and user.customer_id else None
 
 
 def _json_safe(value: Any) -> Any:
@@ -1339,9 +1285,7 @@ def _login_throttle_account_key(storage_key: str) -> str:
     return storage_key.rsplit(":", 1)[-1]
 
 
-def _load_login_throttle_state(
-    db: Session, key: str
-) -> tuple[dict[str, Any], int]:
+def _load_login_throttle_state(db: Session, key: str) -> tuple[dict[str, Any], int]:
     """Lock and load one account's failures; return Retry-After if locked."""
     if engine.dialect.name == "postgresql":
         # Serialize attempts for this account across all FastAPI workers.
@@ -1903,6 +1847,12 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             )
             or 0
         )
+        item["contacts_count"] = (
+            db.scalar(
+                select(func.count(Contact.contact_id)).where(Contact.customer_id == cid)
+            )
+            or 0
+        )
     elif resource == "tickets":
         item["ticket_code"] = (
             item.get("ticket_code")
@@ -1921,7 +1871,44 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             if item.get("contract_id")
             else None
         )
-        plan = db.get(Plan, item.get("plan_id")) if item.get("plan_id") else None
+        # The SLA source of truth is the customer's currently active Contract.
+        # Prefer the Contract explicitly linked to this ticket when it is still
+        # active and belongs to the same Customer; otherwise use the customer's
+        # single active Contract. Support Plans are reusable templates, so the
+        # same Plan may be linked by many Contracts.
+        sla_contract = None
+        if item.get("contract_id"):
+            candidate_contract = db.get(Contract, item.get("contract_id"))
+            if (
+                candidate_contract is not None
+                and candidate_contract.customer_id == item.get("customer_id")
+                and bool(candidate_contract.active)
+            ):
+                sla_contract = candidate_contract
+        if sla_contract is None and item.get("customer_id"):
+            sla_contract = db.scalar(
+                select(Contract)
+                .where(
+                    Contract.customer_id == item.get("customer_id"),
+                    Contract.active.is_(True),
+                )
+                .order_by(Contract.contract_id.asc())
+                .limit(1)
+            )
+        sla_plan = (
+            db.get(Plan, sla_contract.plan_id)
+            if sla_contract is not None and sla_contract.plan_id
+            else None
+        )
+        if sla_plan is not None and not sla_plan.active:
+            sla_plan = None
+        # Keep the legacy ticket.plan_id relation for backwards compatibility,
+        # but show and calculate SLA from the active Contract's current Plan.
+        plan = (
+            db.get(Plan, item.get("plan_id"))
+            if item.get("plan_id")
+            else None
+        )
         asset = db.get(Asset, item.get("asset_id")) if item.get("asset_id") else None
         contact = (
             db.get(Contact, item.get("contact_id")) if item.get("contact_id") else None
@@ -1935,6 +1922,19 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             db.get(Team, item.get("team_id")) if item.get("team_id") else None
         )
         assigned_agent = _ticket_assigned_agent(db, row)
+        sla_start = item.get("created_at") or datetime.combine(
+            item.get("date") or date.today(), time.min
+        )
+        response_target = (
+            _sla_target_datetime(sla_start, sla_plan.response_sla, sla_plan)
+            if sla_plan and sla_plan.response_sla
+            else None
+        )
+        resolution_target = (
+            _sla_target_datetime(sla_start, sla_plan.resolution_sla, sla_plan)
+            if sla_plan and sla_plan.resolution_sla
+            else None
+        )
         item.update(
             customer_name=customer.customer_name if customer else "—",
             project_name=project.project_name if project else "—",
@@ -1946,8 +1946,18 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
                 else (contract.contract_code if contract else "—")
             ),
             contract_code=contract.contract_code if contract else "",
-            plan_name=plan.plan_name if plan else "—",
-            plan_code=plan.plan_code if plan else "",
+            plan_name=sla_plan.plan_name if sla_plan else "No SLA Plan Assigned",
+            plan_code=sla_plan.plan_code if sla_plan else "",
+            sla_contract_id=sla_contract.contract_id if sla_contract else None,
+            sla_plan_id=sla_plan.plan_id if sla_plan else None,
+            sla_plan_name=sla_plan.plan_name if sla_plan else None,
+            sla_plan_type=sla_plan.plan_type if sla_plan else None,
+            sla_response_duration=sla_plan.response_sla if sla_plan else None,
+            sla_resolution_duration=sla_plan.resolution_sla if sla_plan else None,
+            sla_mode=sla_plan.sla_mode if sla_plan else None,
+            sla_time_zone=sla_plan.time_zone if sla_plan else None,
+            sla_response_target_at=response_target.isoformat(timespec="seconds") if response_target else None,
+            sla_resolution_target_at=resolution_target.isoformat(timespec="seconds") if resolution_target else None,
             asset_name=asset.asset_name if asset else "—",
             asset_tag=asset.asset_tag if asset else "—",
             contact_name=contact.fullname if contact else "—",
@@ -1967,6 +1977,11 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             else None
         )
         item["customer_name"] = customer.customer_name if customer else "—"
+        # Stable public aliases keep older contact forms/clients compatible with
+        # the current Contact model (fullname / job_title / type).
+        item["contact_name"] = item.get("fullname") or ""
+        item["position"] = item.get("job_title") or ""
+        item["contact_type"] = item.get("type") or ""
     elif resource == "contracts":
         customer = (
             db.get(Customer, item.get("customer_id"))
@@ -1981,6 +1996,14 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             customer_name=customer.customer_name if customer else "—",
             project_name=project.project_name if project else "—",
             plan_name=plan.plan_name if plan else "—",
+            plan_type=plan.plan_type if plan else "—",
+            response_sla=plan.response_sla if plan else None,
+            resolution_sla=plan.resolution_sla if plan else None,
+            plan_display=(
+                f"{plan.plan_name} | {plan.plan_type} | "
+                f"{plan.response_sla or '—'} | {plan.resolution_sla or '—'}"
+                if plan else "—"
+            ),
         )
     elif resource == "assets":
         customer = (
@@ -2010,9 +2033,19 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             service_names=", ".join(service_names) if service_names else "—",
         )
     elif resource == "users":
+        # Authentication material must never be exposed by list/detail serializers.
+        for sensitive_key in (
+            "password_hash",
+            "two_factor_secret_enc",
+            "device_token_hash",
+        ):
+            item.pop(sensitive_key, None)
+        customer = db.get(Customer, row.customer_id) if row.customer_id else None
+        item["customer_id"] = row.customer_id
+        item["customer_name"] = customer.customer_name if customer else "—"
+        item["customer_active"] = bool(customer.active) if customer else None
         item["two_factor_enabled"] = bool(row.two_factor_enabled)
         item["two_factor_verified"] = bool(row.two_factor_verified)
-        item["device_registered"] = bool(row.device_token_hash)
         team_ids = _user_team_ids(db, row) if row.role == "agent" else []
         team_rows = [db.get(Team, team_id) for team_id in team_ids]
         team_names = [team.team_name for team in team_rows if team]
@@ -2029,16 +2062,6 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
             else None
         )
         item["request_type_name"] = request_type.name if request_type else "—"
-        if item.get("role") == "customer" and item.get("email"):
-            customer = db.scalar(
-                select(Customer).where(
-                    func.lower(Customer.email) == str(item["email"]).lower()
-                )
-            )
-            item["customer_id"] = customer.customer_id if customer else None
-            item["customer_active"] = (
-                bool(customer.active) if customer else bool(item.get("active", True))
-            )
     elif resource == "teams":
         service = (
             db.get(ServiceCatalog, item.get("code_id")) if item.get("code_id") else None
@@ -2167,36 +2190,8 @@ def login(
             ),
         )
     device_hash = _sha256_hex(device_token)
-    # Check concurrency before device binding: an account that is already active
-    # must receive the same explicit duplicate-session warning even when the
-    # second attempt originates from another browser/device.
-    if not payload.takeover:
-        _reject_duplicate_account_login(request, db, user, tab_id_hash)
-    if user.device_token_hash and not hmac.compare_digest(
-        user.device_token_hash, device_hash
-    ):
-        log_action(
-            db,
-            None,
-            "LOGIN_BLOCKED_DEVICE",
-            "Authentication",
-            f"Blocked sign-in from an unregistered browser device for {user.email}",
-            request=request,
-            entity_id=user.user_id,
-            entity_label=user.email,
-        )
-        db.commit()
-        raise HTTPException(
-            status_code=403,
-            detail=(
-                "This account is registered to another device. "
-                "Ask an administrator to reset the authorized device "
-                "before changing devices."
-            ),
-        )
-
-    # A final locked check at successful 2FA completion protects simultaneous
-    # login races; the original session is never silently revoked.
+    # The latest tab is allowed to complete sign-in. Older sessions are revoked
+    # only after this tab successfully completes the required 2FA step.
     _clear_login_failures(db, throttle_key)
 
     # Expired challenges are no longer useful. Purge them during login and replace
@@ -2209,31 +2204,60 @@ def login(
         db.delete(prior_challenge)
         db.flush()
 
-    # An inconsistent old row is never treated as verified; force fresh enrollment.
-    if (user.two_factor_enabled or user.two_factor_verified) and not (
-        user.two_factor_enabled
-        and user.two_factor_verified
-        and user.two_factor_secret_enc
+    # Never clear or regenerate an existing enrollment during login. A verified
+    # enrollment always goes to OTP-only mode. A partially inconsistent row is
+    # blocked and must be explicitly reset by an Admin from User Management.
+    two_factor_enabled = bool(user.two_factor_enabled)
+    two_factor_verified = bool(user.two_factor_verified)
+    has_encrypted_secret = bool(user.two_factor_secret_enc)
+    if two_factor_enabled != two_factor_verified or (
+        two_factor_enabled and not has_encrypted_secret
     ):
-        _reset_user_two_factor_enrollment(db, user)
         log_action(
             db,
             {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
-            "TWO_FACTOR_RECOVERED",
+            "TWO_FACTOR_STATE_INVALID",
             "Authentication",
-            "Incomplete authenticator state was cleared; fresh enrollment required",
+            "Login blocked because the saved authenticator enrollment state is incomplete; Admin reset required",
             request=request,
             entity_id=user.user_id,
             entity_label=user.email,
         )
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Your authenticator enrollment is incomplete. Please ask an "
+                "Admin to reset 2FA for your account before signing in again."
+            ),
+        )
 
-    mode = (
-        "verify"
-        if user.two_factor_enabled
-        and user.two_factor_verified
-        and user.two_factor_secret_enc
-        else "setup"
-    )
+    if has_encrypted_secret:
+        # Detect a secret encrypted with a missing/changed SESSION_SECRET before
+        # asking the user for an OTP that the server cannot validate.
+        try:
+            _decrypt_totp_secret(user.two_factor_secret_enc or "")
+        except HTTPException as exc:
+            log_action(
+                db,
+                {"user_id": user.user_id, "fullname": user.fullname, "role": user.role},
+                "TWO_FACTOR_SECRET_UNREADABLE",
+                "Authentication",
+                "Login blocked because the stored authenticator secret cannot be decrypted; Admin reset required",
+                request=request,
+                entity_id=user.user_id,
+                entity_label=user.email,
+            )
+            db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Your saved authenticator secret cannot be read. Please ask "
+                    "an Admin to reset 2FA for your account."
+                ),
+            ) from exc
+
+    mode = "verify" if two_factor_enabled and two_factor_verified else "setup"
     db.add(
         AuthChallenge(
             tab_id_hash=tab_id_hash,
@@ -2251,12 +2275,20 @@ def login(
         )
     )
     db.commit()
+    enrollment_state = {
+        "two_factor_enabled": two_factor_enabled,
+        "two_factor_verified": two_factor_verified,
+    }
     if mode == "verify":
         return {
+            **enrollment_state,
             "requires_2fa": True,
+            "requires_2fa_setup": False,
             "message": "Enter the current six-digit code from your authenticator app.",
         }
     return {
+        **enrollment_state,
+        "requires_2fa": False,
         "requires_2fa_setup": True,
         "message": "Set up an authenticator app to finish signing in.",
     }
@@ -2365,6 +2397,20 @@ def verify_two_factor(
             entity_id=user.user_id,
             entity_label=user.email,
         )
+        # Persist enrollment BEFORE creating the authenticated session. The
+        # session helper locks and refreshes the User row; without this commit,
+        # populate_existing can reload False flags and erase this verification.
+        db.commit()
+        db.refresh(user)
+        if not (
+            user.two_factor_enabled
+            and user.two_factor_verified
+            and user.two_factor_secret_enc
+        ):
+            raise HTTPException(
+                status_code=500,
+                detail="Authenticator enrollment could not be saved. Please contact an Admin.",
+            )
     return _issue_authenticated_session(request, db, user, device_hash)
 
 
@@ -2434,10 +2480,6 @@ def auth_session_heartbeat(
     valid = bool(
         user is not None
         and user.active
-        and user.device_token_hash
-        and hmac.compare_digest(
-            auth_session.device_token_hash, user.device_token_hash
-        )
         and auth_session.last_activity_at is not None
         and now - auth_session.last_activity_at
         < timedelta(seconds=SESSION_IDLE_TIMEOUT_SECONDS)
@@ -2445,7 +2487,10 @@ def auth_session_heartbeat(
     if not valid:
         auth_session.revoked_at = now
         db.commit()
-        raise HTTPException(status_code=401, detail="Your session has expired. Please sign in again.")
+        raise HTTPException(
+            status_code=401,
+            detail="Your session has expired. Please sign in again.",
+        )
     auth_session.last_heartbeat_at = now
     auth_session.close_requested_at = None
     db.commit()
@@ -2626,7 +2671,7 @@ def lookups(
             Contact.customer_id == actor_customer_id(db, actor)
         )
     contacts = db.scalars(contacts_query).all()
-    return {
+    result = {
         "customers": [serialize_row(db, "customers", x) for x in customers],
         "projects": [serialize_row(db, "projects", x) for x in projects],
         "contracts": [serialize_row(db, "contracts", x) for x in contracts],
@@ -2637,6 +2682,11 @@ def lookups(
         "users": [serialize_row(db, "users", x) for x in users],
         "teams": [serialize_row(db, "teams", x) for x in teams],
     }
+    if actor.get("role") == "customer":
+        for records in result.values():
+            for item in records:
+                item.pop("active", None)
+    return result
 
 
 @app.get("/api/dashboard/stats")
@@ -3030,7 +3080,10 @@ def list_notifications(
 ) -> dict[str, Any]:
     query = (
         select(NotificationItem)
-        .where(NotificationItem.user_id == actor["user_id"])
+        .where(
+            NotificationItem.user_id == actor["user_id"],
+            NotificationItem.ticket_id.is_not(None),
+        )
         .order_by(NotificationItem.created_at.desc())
     )
     rows = db.scalars(query.limit(limit)).all()
@@ -3038,6 +3091,7 @@ def list_notifications(
         db.scalar(
             select(func.count(NotificationItem.notification_id)).where(
                 NotificationItem.user_id == actor["user_id"],
+                NotificationItem.ticket_id.is_not(None),
                 NotificationItem.is_read.is_(False),
             )
         )
@@ -3084,6 +3138,7 @@ def mark_all_notifications_read(
 ) -> dict[str, str]:
     db.query(NotificationItem).filter(
         NotificationItem.user_id == actor["user_id"],
+        NotificationItem.ticket_id.is_not(None),
         NotificationItem.is_read.is_(False),
     ).update({"is_read": True}, synchronize_session=False)
     db.commit()
@@ -3236,122 +3291,17 @@ def admin_reset_password(
     }
 
 
-@app.post("/api/users/{user_id}/reset-device")
-def admin_reset_authorized_device(
-    user_id: int,
-    request: Request,
-    db: Session = DB_SESSION_DEPENDENCY,
-    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
-) -> dict[str, str]:
-    admin_only(actor)
-    user = db.get(User, user_id)
-    if not user:
-        raise HTTPException(status_code=404, detail="User not found.")
-
-    # A device reset is not a password reset. Deliberately preserve both
-    # password_hash and must_change_password; only device registration and
-    # active sessions are reset here.
-    user.device_token_hash = None
-    user.device_registered_at = None
-    _revoke_user_sessions(db, user.user_id)
-    log_action(
-        db,
-        actor,
-        "DEVICE_RESET",
-        "User Management",
-        f"Admin reset the authorized browser device for {user.email}",
-        request=request,
-        entity_id=user.user_id,
-        entity_label=user.email,
-    )
-    db.commit()
-    return {
-        "message": (
-            f"Authorized device reset for {user.email}. "
-            "Their next successful two-factor sign-in will register "
-            "the new browser."
-        )
-    }
-
-
-@app.post("/api/auth/device/reset")
-def self_reset_authorized_device(
-    payload: DeviceResetBody,
-    request: Request,
-    db: Session = DB_SESSION_DEPENDENCY,
-    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
-) -> dict[str, str]:
-    """Allow Admin, Agent and Customer to reset only their own device binding."""
-    user = db.scalar(
-        select(User).where(User.user_id == int(actor["user_id"])).with_for_update()
-    )
-    if user is None or not user.active:
-        raise HTTPException(status_code=404, detail="User not found.")
-    if not verify_password(payload.current_password, user.password_hash):
-        raise HTTPException(
-            status_code=401, detail="Your current password is incorrect."
-        )
-
-    # Do not modify password_hash, must_change_password or authenticator enrollment.
-    # Revoke only this user's sessions/challenges and clear their device binding.
-    user.device_token_hash = None
-    user.device_registered_at = None
-    _revoke_user_sessions(db, user.user_id)
-    log_action(
-        db,
-        actor,
-        "DEVICE_RESET_SELF",
-        "Authentication",
-        f"User reset their own authorized browser device for {user.email}",
-        request=request,
-        entity_id=user.user_id,
-        entity_label=user.email,
-    )
-    db.commit()
-    return {
-        "message": (
-            "Your authorized device was reset. You have been signed out. "
-            "Your next sign-in will register this browser and still require 2FA."
-        )
-    }
-
-
 @app.post("/api/auth/2fa/reset")
 def self_reset_two_factor(
-    payload: TwoFactorResetBody,
-    request: Request,
-    db: Session = DB_SESSION_DEPENDENCY,
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, str]:
-    """Reset the signed-in user's authenticator after password confirmation."""
-    user = db.scalar(
-        select(User).where(User.user_id == int(actor["user_id"])).with_for_update()
+    """Retain the old route for compatibility, but never reset enrollment here."""
+    message = (
+        "Use User Management to reset another account's 2FA."
+        if actor.get("role") == "admin"
+        else "Only an Admin can reset 2FA from User Management."
     )
-    if user is None or not user.active:
-        raise HTTPException(status_code=404, detail="User not found.")
-    if not verify_password(payload.current_password, user.password_hash):
-        raise HTTPException(
-            status_code=401, detail="Your current password is incorrect."
-        )
-    _reset_user_two_factor_enrollment(db, user)
-    log_action(
-        db,
-        actor,
-        "TWO_FACTOR_RESET",
-        "Authentication",
-        f"User reset their own authenticator enrollment for {user.email}",
-        request=request,
-        entity_id=user.user_id,
-        entity_label=user.email,
-    )
-    db.commit()
-    return {
-        "message": (
-            "Your authenticator enrollment was reset. You have been signed out; "
-            "sign in again to scan a new QR code."
-        )
-    }
-
+    raise HTTPException(status_code=403, detail=message)
 
 @app.post("/api/users/{user_id}/reset-2fa")
 def admin_reset_two_factor(
@@ -4637,15 +4587,17 @@ def _active_admin_users(db: Session) -> list[User]:
 
 
 def _ticket_customer_user(db: Session, ticket: Ticket) -> User | None:
-    customer = db.get(Customer, ticket.customer_id) if ticket.customer_id else None
-    if not customer or not customer.email:
+    if not ticket.customer_id:
         return None
     return db.scalar(
-        select(User).where(
-            func.lower(User.email) == customer.email.lower(),
+        select(User)
+        .where(
+            User.customer_id == ticket.customer_id,
             User.role == "customer",
             User.active.is_(True),
         )
+        .order_by(User.user_id)
+        .limit(1)
     )
 
 
@@ -5658,23 +5610,105 @@ def assign_generated_code(db: Session, resource: str, row: Any) -> str | None:
             {"lock_key": lock_key},
         )
     column = getattr(model, field_name)
-    pattern = re.compile(rf"^{re.escape(prefix)}-{year}-(\d+)$")
+    pattern = re.compile(rf"^{re.escape(prefix)}-{year}-(\d+)$", re.IGNORECASE)
     used = []
     for value in db.scalars(
-        select(column).where(column.like(f"{prefix}-{year}-%"))
+        select(column).where(func.lower(column).like(f"{prefix.lower()}-{year}-%"))
     ).all():
-        match = pattern.match(str(value or ""))
+        match = pattern.fullmatch(str(value or ""))
         if match:
             used.append(int(match.group(1)))
     row_number = int(getattr(row, pk_name))
     sequence = max(row_number, max(used, default=0) + 1)
     code = f"{prefix}-{year}-{sequence:03d}"
-    while db.scalar(select(column).where(column == code)) is not None:
+    while db.scalar(
+        select(getattr(model, pk_name)).where(func.lower(column) == code.casefold())
+    ) is not None:
         sequence += 1
         code = f"{prefix}-{year}-{sequence:03d}"
     setattr(row, field_name, code)
     db.flush()
     return code
+
+
+def ensure_public_record_codes() -> None:
+    """Add, backfill, and uniquely index public codes on legacy installations.
+
+    Existing non-empty identifiers are preserved. If an old database contains
+    duplicate identifiers, the first row by primary key keeps its value and later
+    duplicates receive newly generated identifiers. Null identifiers are backfilled.
+    """
+    code_fields = {
+        "projects": (Project, "project_code", "project_id", "VARCHAR(50)"),
+        "contracts": (Contract, "contract_code", "contract_id", "VARCHAR(60)"),
+        "plans": (Plan, "plan_code", "plan_id", "VARCHAR(50)"),
+        "teams": (Team, "team_code", "team_id", "VARCHAR(50)"),
+    }
+    table_names = set(inspect(engine).get_table_names())
+    with engine.begin() as conn:
+        for table_name, (_model, column_name, _pk_name, ddl) in code_fields.items():
+            if table_name not in table_names:
+                continue
+            columns = {column["name"] for column in inspect(conn).get_columns(table_name)}
+            if column_name not in columns:
+                conn.execute(
+                    text(f"ALTER TABLE {table_name} ADD COLUMN {column_name} {ddl}")
+                )
+
+    db = SessionLocal()
+    try:
+        for resource, (model, field_name, pk_name, _ddl) in code_fields.items():
+            if resource not in table_names:
+                continue
+            rows = db.scalars(select(model).order_by(getattr(model, pk_name))).all()
+            seen: set[str] = set()
+            for row in rows:
+                current = str(getattr(row, field_name, "") or "").strip()
+                if not current:
+                    continue
+                folded = current.casefold()
+                if folded in seen:
+                    logger.warning(
+                        "Duplicate %s '%s' on %s row %s; regenerating the later row code.",
+                        field_name, current, resource, getattr(row, pk_name),
+                    )
+                    setattr(row, field_name, None)
+                else:
+                    seen.add(folded)
+            db.flush()
+            for row in rows:
+                if not str(getattr(row, field_name, "") or "").strip():
+                    assign_generated_code(db, resource, row)
+        db.commit()
+    except Exception:
+        db.rollback()
+        logger.exception("Could not backfill public record codes")
+        raise
+    finally:
+        db.close()
+
+    # SQLAlchemy create_all() does not add indexes to tables that already existed.
+    # Check existing unique indexes/constraints first to avoid redundant indexes.
+    inspector = inspect(engine)
+    for table_name, (_model, column_name, _pk_name, _ddl) in code_fields.items():
+        if table_name not in set(inspector.get_table_names()):
+            continue
+        has_unique_lookup = any(
+            index.get("unique") and index.get("column_names") == [column_name]
+            for index in inspector.get_indexes(table_name)
+        ) or any(
+            constraint.get("column_names") == [column_name]
+            for constraint in inspector.get_unique_constraints(table_name)
+        )
+        if not has_unique_lookup:
+            index_name = f"ux_{table_name}_{column_name}"
+            with engine.begin() as conn:
+                conn.execute(
+                    text(
+                        f"CREATE UNIQUE INDEX IF NOT EXISTS {index_name} "
+                        f"ON {table_name} ({column_name})"
+                    )
+                )
 
 
 def refresh_team_member_label(db: Session, team_id: int | None) -> None:
@@ -5766,6 +5800,9 @@ def check_resource_access(resource: str, actor: dict[str, Any], operation: str) 
                     "tools."
                 ),
             )
+        if resource == "contacts" and operation in {"read", "update"}:
+            # Agents may maintain existing company contacts, but cannot create or delete them.
+            return
         if resource in {
             "customers",
             "contacts",
@@ -5784,6 +5821,8 @@ def check_resource_access(resource: str, actor: dict[str, Any], operation: str) 
             detail="Your agent role does not have permission for this module/action.",
         )
     if role == "customer":
+        if resource in {"projects", "contracts", "plans"} and operation == "read":
+            return
         if resource == "tickets" and operation in {"read", "create"}:
             return
         if resource == "tickets" and operation == "update":
@@ -6014,12 +6053,205 @@ def _agent_can_access_ticket(
     return assigned_to_current_agent or belongs_to_ticket_team
 
 
+def _normalized_customer_company_name(value: Any) -> str:
+    """Normalize a customer company name for duplicate directory grouping."""
+    normalized = unicodedata.normalize("NFKC", str(value or ""))
+    return re.sub(r"\s+", " ", normalized).strip().casefold()
+
+
+def _resolve_unique_customer_by_name(db: Session, customer_name: str) -> Customer:
+    """Resolve one Customer by its human-readable company name, rejecting ambiguity."""
+    normalized_name = _normalized_customer_company_name(customer_name)
+    if not normalized_name:
+        raise HTTPException(status_code=422, detail="Customer company name is required.")
+    matches = [
+        row
+        for row in db.scalars(select(Customer).order_by(Customer.customer_id.asc())).all()
+        if _normalized_customer_company_name(row.customer_name) == normalized_name
+    ]
+    if not matches:
+        raise HTTPException(status_code=404, detail="Customer company not found.")
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"More than one Customer company is named '{customer_name}'. "
+                "Rename duplicate Customer companies before using name-based Contacts links."
+            ),
+        )
+    return matches[0]
+
+
+def _resolve_unique_contact_by_name(
+    db: Session, customer_id: int, contact_name: str
+) -> Contact:
+    """Resolve a Contact name only within its exact parent Customer."""
+    normalized_name = _normalized_customer_company_name(contact_name)
+    if not normalized_name:
+        raise HTTPException(status_code=422, detail="Contact name is required.")
+    matches = [
+        row
+        for row in db.scalars(
+            select(Contact)
+            .where(Contact.customer_id == customer_id)
+            .order_by(Contact.contact_id.asc())
+        ).all()
+        if _normalized_customer_company_name(row.fullname) == normalized_name
+    ]
+    if not matches:
+        raise HTTPException(
+            status_code=404, detail="Contact not found under this Customer company."
+        )
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"More than one contact named '{contact_name}' belongs to this company. "
+                "Give each Contact a unique name within its Customer company."
+            ),
+        )
+    return matches[0]
+
+
+def _parse_contact_name_route(raw_query: str) -> tuple[str, str]:
+    """Parse encoded `CustomerName'sContactName` query text.
+
+    Frontend route components percent-encode apostrophes inside names (%27),
+    leaving exactly one literal `'s` delimiter between the two names.
+    """
+    raw = str(raw_query or "")
+    if not raw or "=" in raw or "&" in raw or raw.count("'s") != 1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "Contact detail URL must use the format "
+                "/record-detail?CustomerName'sContactName."
+            ),
+        )
+    raw_customer_name, raw_contact_name = raw.split("'s", 1)
+    try:
+        customer_name = unquote(raw_customer_name, encoding="utf-8", errors="strict")
+        contact_name = unquote(raw_contact_name, encoding="utf-8", errors="strict")
+    except (UnicodeDecodeError, ValueError):
+        raise HTTPException(
+            status_code=400, detail="Customer or Contact name has invalid URL encoding."
+        ) from None
+    if not customer_name.strip() or not contact_name.strip():
+        raise HTTPException(
+            status_code=422, detail="Both Customer and Contact names are required."
+        )
+    return customer_name.strip(), contact_name.strip()
+
+
+def _ensure_customer_name_unique(
+    db: Session, customer_name: str, exclude_customer_id: int | None = None
+) -> None:
+    """Prevent new duplicate company names so they remain safe URL identifiers."""
+    normalized_name = _normalized_customer_company_name(customer_name)
+    if not normalized_name:
+        raise HTTPException(status_code=422, detail="Customer company name is required.")
+    duplicates = [
+        row
+        for row in db.scalars(select(Customer)).all()
+        if row.customer_id != exclude_customer_id
+        and _normalized_customer_company_name(row.customer_name) == normalized_name
+    ]
+    if duplicates:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "A Customer company with this name already exists. "
+                "Company names must be unique for name-based Contacts URLs."
+            ),
+        )
+
+
+def _parse_contact_customer_ids(
+    customer_id: int | None,
+    company_id: int | None,
+    customer_ids: str | None,
+) -> list[int] | None:
+    """Parse a single-company filter or a deduplicated same-name company group."""
+    if customer_id is not None and company_id is not None and customer_id != company_id:
+        raise HTTPException(
+            status_code=422,
+            detail="customer_id and company_id must identify the same company.",
+        )
+
+    scalar_id = customer_id if customer_id is not None else company_id
+    parsed: list[int] = []
+    if customer_ids is not None:
+        for value in re.split(r"[,;]", str(customer_ids)):
+            token = value.strip()
+            if not token:
+                continue
+            if not token.isdigit() or int(token) < 1:
+                raise HTTPException(
+                    status_code=422,
+                    detail="customer_ids must contain comma-separated positive Customer IDs.",
+                )
+            parsed.append(int(token))
+        if not parsed:
+            raise HTTPException(status_code=422, detail="customer_ids cannot be empty.")
+
+    if scalar_id is not None:
+        if parsed and scalar_id not in parsed:
+            raise HTTPException(
+                status_code=422,
+                detail="customer_id must be included in customer_ids.",
+            )
+        parsed.append(scalar_id)
+
+    if not parsed:
+        return None
+    ids = sorted(set(parsed))
+    if len(ids) > 100:
+        raise HTTPException(
+            status_code=422, detail="A company group cannot contain more than 100 Customer IDs."
+        )
+    return ids
+
+
+def _require_single_contact_company(customer_ids: list[int] | None) -> None:
+    """Require Contacts list/detail pages to be scoped to one Customer ID."""
+    if customer_ids is not None and len(customer_ids) != 1:
+        raise HTTPException(
+            status_code=422,
+            detail="A company Contacts page must be scoped to exactly one Customer ID.",
+        )
+
+
+def _validate_contact_company_group(
+    db: Session, customer_ids: list[int], actor: dict[str, Any]
+) -> list[Customer]:
+    """Ensure grouped IDs exist and represent one normalized company name."""
+    companies = list(
+        db.scalars(
+            select(Customer)
+            .where(Customer.customer_id.in_(customer_ids))
+            .order_by(Customer.customer_id.asc())
+        ).all()
+    )
+    if len(companies) != len(customer_ids):
+        raise HTTPException(status_code=404, detail="Customer company not found.")
+    company_names = {_normalized_customer_company_name(row.customer_name) for row in companies}
+    if len(company_names) != 1 or not next(iter(company_names), ""):
+        raise HTTPException(
+            status_code=422,
+            detail="Grouped Customer IDs must belong to the same company name.",
+        )
+    if actor.get("role") == "customer" and any(not row.active for row in companies):
+        raise HTTPException(status_code=404, detail="Customer company not found.")
+    return companies
+
+
 def scope_rows(
     db: Session, resource: str, rows: list[Any], actor: dict[str, Any]
 ) -> list[Any]:
-    # Admins retain visibility of inactive records so they can reactivate them.
-    # All other roles receive active records only.
-    if actor["role"] != "admin":
+    # Customers receive active records only. Admins and Agents can see inactive
+    # rows (including their lifecycle status); activation remains a separately
+    # authorized operation.
+    if actor["role"] == "customer":
         rows = [row for row in rows if bool(getattr(row, "active", True))]
     if actor["role"] == "agent" and resource == "tickets":
         current_agent = db.get(User, actor.get("user_id"))
@@ -6049,7 +6281,157 @@ def scope_rows(
         return [r for r in rows if cust_id is not None and r.customer_id == cust_id]
     if resource == "services":
         return [r for r in rows if r.customer_visible]
+    if resource == "projects":
+        return [r for r in rows if cust_id is not None and r.customer_id == cust_id]
+    if resource == "contracts":
+        return [r for r in rows if cust_id is not None and r.customer_id == cust_id]
+    if resource == "plans":
+        linked_plan_ids = set(
+            db.scalars(
+                select(Contract.plan_id).where(
+                    Contract.customer_id == cust_id,
+                    Contract.plan_id.is_not(None),
+                )
+            ).all()
+        ) if cust_id is not None else set()
+        return [r for r in rows if r.plan_id in linked_plan_ids]
     return []
+
+
+@app.get("/api/contact-detail-by-name")
+def get_contact_detail_by_name(
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, Any]:
+    """Resolve `/record-detail?CustomerName'sContactName` without numeric URL IDs."""
+    check_resource_access("contacts", actor, "read")
+    customer_name, contact_name = _parse_contact_name_route(request.url.query)
+    customer = _resolve_unique_customer_by_name(db, customer_name)
+    if actor.get("role") == "customer" and (
+        not customer.active or customer.customer_id != actor_customer_id(db, actor)
+    ):
+        raise HTTPException(status_code=404, detail="Contact not found.")
+    contact = _resolve_unique_contact_by_name(db, customer.customer_id, contact_name)
+    if actor.get("role") == "customer" and not contact.active:
+        raise HTTPException(status_code=404, detail="Contact not found.")
+    result = serialize_row(db, "contacts", contact)
+    result["customer_name"] = customer.customer_name
+    return jsonable_encoder(result)
+
+
+@app.get("/api/record-detail")
+def get_public_record_detail(
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, Any]:
+    """Resolve human-readable bare-query URLs for Contacts, Contracts, Plans, and Teams.
+
+    Examples: /api/record-detail?CTR-2026-014, /?SPL-2026-032, /?Support%20Desk,
+    and /?CustomerName'sContactName. Legacy resource/id query strings remain valid.
+    """
+    raw_query = str(request.url.query or "")
+    if not raw_query:
+        raise HTTPException(status_code=422, detail="A record reference is required.")
+
+    # Backward compatibility for links created before public-code routing.
+    query_values = request.query_params
+    if query_values.get("resource") or query_values.get("id"):
+        resource = str(query_values.get("resource") or "").strip().lower()
+        item_ref = str(query_values.get("id") or "").strip()
+        if not resource or not item_ref or resource not in {
+            "contacts", "contracts", "plans", "services", "teams", "users"
+        }:
+            raise HTTPException(status_code=422, detail="Legacy record detail URL is incomplete.")
+        row = resolve_resource_record(db, resource, item_ref)
+    elif "'s" in raw_query:
+        resource = "contacts"
+        customer_name, contact_name = _parse_contact_name_route(raw_query)
+        customer = _resolve_unique_customer_by_name(db, customer_name)
+        if actor.get("role") == "customer" and (
+            not customer.active or customer.customer_id != actor_customer_id(db, actor)
+        ):
+            raise HTTPException(status_code=404, detail="Contact not found.")
+        row = _resolve_unique_contact_by_name(db, customer.customer_id, contact_name)
+        if actor.get("role") == "customer" and not row.active:
+            raise HTTPException(status_code=404, detail="Contact not found.")
+    else:
+        if "=" in raw_query or "&" in raw_query:
+            raise HTTPException(
+                status_code=422,
+                detail="Use one URL-encoded public code or team name as the query string.",
+            )
+        try:
+            reference = unquote(raw_query, encoding="utf-8", errors="strict").strip()
+        except (UnicodeDecodeError, ValueError):
+            raise HTTPException(status_code=400, detail="Invalid URL encoding in record reference.") from None
+        if not reference:
+            raise HTTPException(status_code=422, detail="A record reference is required.")
+        if reference.upper().startswith("CTR-"):
+            resource = "contracts"
+            row = resolve_resource_record(db, resource, reference)
+        elif reference.upper().startswith("SPL-"):
+            resource = "plans"
+            row = resolve_resource_record(db, resource, reference)
+        else:
+            # Preserve older stored Contract/Plan public codes (for example, legacy
+            # seed codes) while all newly generated records use CTR-/SPL- prefixes.
+            legacy_contract = db.scalar(
+                select(Contract).where(
+                    func.lower(func.trim(Contract.contract_code)) == reference.casefold()
+                )
+            )
+            legacy_plan = db.scalar(
+                select(Plan).where(
+                    func.lower(func.trim(Plan.plan_code)) == reference.casefold()
+                )
+            )
+            if legacy_contract is not None:
+                resource, row = "contracts", legacy_contract
+            elif legacy_plan is not None:
+                resource, row = "plans", legacy_plan
+            else:
+                resource = "teams"
+                team_matches = db.scalars(
+                    select(Team).where(
+                        func.lower(func.trim(Team.team_name)) == reference.casefold()
+                    ).limit(2)
+                ).all()
+                if len(team_matches) > 1:
+                    raise HTTPException(
+                        status_code=409,
+                        detail="More than one Support Team has this name. Please make Team names unique.",
+                    )
+                row = team_matches[0] if team_matches else None
+
+    check_resource_access(resource, actor, "read")
+    if row is None or (actor.get("role") == "customer" and not bool(getattr(row, "active", True))):
+        raise HTTPException(status_code=404, detail="Record not found.")
+
+    if actor.get("role") == "customer":
+        customer_id = actor_customer_id(db, actor)
+        if resource == "contracts" and row.customer_id != customer_id:
+            raise HTTPException(status_code=404, detail="Contract not found.")
+        if resource == "plans":
+            linked_contract = db.scalar(
+                select(Contract.contract_id).where(
+                    Contract.customer_id == customer_id,
+                    Contract.plan_id == row.plan_id,
+                    Contract.active.is_(True),
+                ).limit(1)
+            )
+            if not linked_contract:
+                raise HTTPException(status_code=404, detail="Support Plan not found.")
+
+    serialized = serialize_row(db, resource, row)
+    if resource == "contacts":
+        customer = db.get(Customer, row.customer_id)
+        serialized["customer_name"] = customer.customer_name if customer else ""
+    if actor.get("role") == "customer":
+        serialized.pop("active", None)
+    serialized["_resource"] = resource
+    return jsonable_encoder(serialized)
 
 
 @app.get("/api/{resource}")
@@ -6065,15 +6447,60 @@ def list_resource(
     offset: int = Query(default=0, ge=0),
     db: Session = DB_SESSION_DEPENDENCY,
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+    customer_id: int | None = Query(default=None, ge=1),
+    company_id: int | None = Query(default=None, ge=1),
+    customer_ids: str | None = None,
+    # Backward compatibility for existing Contacts links that used `customer=`.
+    customer: int | None = None,
+    # Human-readable Customer name filter used by name-based Contacts page URLs.
+    customer_name: str | None = Query(default=None),
 ) -> Any:
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "read")
+    if (customer_id is not None or company_id is not None or customer_ids is not None or customer_name is not None) and resource != "contacts":
+        raise HTTPException(
+            status_code=422,
+            detail="Customer/company filtering is supported only for Contacts.",
+        )
+    if customer_name is not None and any(
+        value is not None for value in (customer_id, company_id, customer_ids, customer)
+    ):
+        raise HTTPException(
+            status_code=422,
+            detail="Use either customer_name or a Customer ID filter, not both.",
+        )
+    if customer is not None and customer_id is not None and customer != customer_id:
+        raise HTTPException(status_code=422, detail="customer and customer_id must identify the same company.")
+    if customer is not None and company_id is not None and customer != company_id:
+        raise HTTPException(status_code=422, detail="customer and company_id must identify the same company.")
+    if customer_name is not None:
+        selected_company = _resolve_unique_customer_by_name(db, customer_name)
+        if actor.get("role") == "customer" and (
+            not selected_company.active
+            or selected_company.customer_id != actor_customer_id(db, actor)
+        ):
+            raise HTTPException(status_code=404, detail="Customer company not found.")
+        contact_customer_ids = [selected_company.customer_id]
+    else:
+        contact_customer_ids = _parse_contact_customer_ids(
+            customer_id if customer_id is not None else customer,
+            company_id,
+            customer_ids,
+        )
+    if resource == "contacts":
+        _require_single_contact_company(contact_customer_ids)
 
     # Audit Log supports database-backed pagination. Keep the unpaginated list
     # response for existing CSV export and any older clients that call this
     # endpoint without `limit`.
     if resource == "audit-logs":
+        # Default to today's records in Myanmar time. Explicit date ranges remain
+        # untouched so historical searches continue to work.
+        if not from_date and not to_date:
+            today = yangon_today()
+            from_date = today.isoformat()
+            to_date = today.isoformat()
         audit_filters = []
         if search.strip():
             term = search.strip().casefold()
@@ -6180,6 +6607,12 @@ def list_resource(
     model = RESOURCE_MODELS[resource]
     pk = RESOURCE_PK[resource]
     query = select(model)
+    if resource == "contacts" and contact_customer_ids is not None:
+        _validate_contact_company_group(db, contact_customer_ids, actor)
+        # Apply the exact selected company/group boundary in SQL before loading
+        # or serializing contacts. Group IDs are allowed only for duplicate
+        # Customer rows sharing the same normalized company name.
+        query = query.where(Contact.customer_id.in_(contact_customer_ids))
     if resource == "audit-logs":
         query = query.order_by(AuditLog.created_at.desc())
     elif resource == "tickets":
@@ -6263,7 +6696,13 @@ def list_resource(
                     status_code=422, detail="to_date must be YYYY-MM-DD."
                 ) from None
             rows = [r for r in rows if r.created_at.date() <= end]
-    return jsonable_encoder([serialize_row(db, resource, row) for row in rows])
+    serialized_rows = [serialize_row(db, resource, row) for row in rows]
+    if actor.get("role") == "customer":
+        for item in serialized_rows:
+            item.pop("active", None)
+            if resource == "projects":
+                item.pop("status", None)
+    return jsonable_encoder(serialized_rows)
 
 
 def validate_primary_contact(
@@ -6333,6 +6772,11 @@ def validate_customer_relationships(
     if resource not in {"contacts", "contracts", "assets", "tickets"}:
         return
     customer_id = value("customer_id")
+    if resource == "contacts" and customer_id in (None, ""):
+        raise HTTPException(
+            status_code=422,
+            detail="Select an existing Customer company for this contact.",
+        )
     project_id = value("project_id")
     if resource in {"contacts", "contracts", "assets", "tickets"} and customer_id:
         if not db.get(Customer, customer_id):
@@ -6569,6 +7013,31 @@ def validate_record_dates(
             )
 
 
+def normalize_contact_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Normalize legacy contact field names to the canonical ORM fields."""
+    normalized = dict(payload)
+    aliases = {
+        "contact_name": "fullname",
+        "full_name": "fullname",
+        "name": "fullname",
+        "position": "job_title",
+        "contact_position": "job_title",
+        "contact_type": "type",
+    }
+    for alias, canonical in aliases.items():
+        if alias in normalized and canonical not in normalized:
+            normalized[canonical] = normalized[alias]
+    if "fullname" in normalized:
+        normalized["fullname"] = str(normalized.get("fullname") or "").strip()
+        if not normalized["fullname"]:
+            raise HTTPException(status_code=422, detail="Contact Name is required.")
+    if "job_title" in normalized and normalized["job_title"] is not None:
+        normalized["job_title"] = str(normalized["job_title"]).strip() or None
+    if "type" in normalized and normalized["type"] is not None:
+        normalized["type"] = str(normalized["type"]).strip() or None
+    return normalized
+
+
 def validate_contact_fields(resource: str, data: dict[str, Any]) -> None:
     (
         "Validate phone numbers and email addresses before writing them to the "
@@ -6791,6 +7260,9 @@ def integrity_error_message(exc: IntegrityError, resource: str, operation: str) 
         match = re.search(r"key\s*\(\s*([\w, ]+)\s*\)\s*=", original, re.I)
         if match:
             unique_column = match.group(1).strip().split(",")[0].strip()
+    if resource == "contracts" and "ux_contracts_customer_contract_name" in lowered:
+        logger.warning("Duplicate Customer Contract name conflict: %s", original)
+        return "This Customer already has a Contract with that name. Enter a different Contract Name."
     if unique_column or "unique constraint" in lowered or "duplicate key" in lowered:
         label = field_labels.get(
             unique_column or "",
@@ -6841,85 +7313,90 @@ def integrity_error_message(exc: IntegrityError, resource: str, operation: str) 
     )
 
 
-def ensure_customer_login_account(
-    db: Session,
-    customer: Customer,
-    actor: dict[str, Any] | None = None,
-    *,
-    create_if_missing: bool = True,
-) -> tuple[User | None, bool]:
-    """Keep a Customer profile linked to exactly one Customer login by email.
+def validate_contract_relationships(
+    db: Session, data: dict[str, Any], current: Contract | None = None
+) -> None:
+    """Allow multiple Contracts per Customer, while preventing duplicate names.
 
-    The email is the existing relationship key used by the portal and serializer.
-    New accounts receive an undisclosed random credential and must use Admin's
-    password-reset flow before their first sign-in.
+    A Customer may hold multiple distinct Contracts. Contract Name must be unique
+    within that Customer (case/whitespace-insensitive), and each Project may still
+    be linked to only one Contract. Support Plans remain reusable templates.
     """
-    email = str(customer.email or "").strip().lower()
-    if not email:
-        if create_if_missing:
+    contract_id = current.contract_id if current is not None else None
+    project_id = data.get("project_id", current.project_id if current else None)
+    plan_id = data.get("plan_id", current.plan_id if current else None)
+    customer_id = data.get("customer_id", current.customer_id if current else None)
+    contract_name = str(
+        data.get("contract_name", current.contract_name if current else "") or ""
+    ).strip()
+
+    if not customer_id or db.get(Customer, customer_id) is None:
+        raise HTTPException(status_code=422, detail="Select an existing Customer company.")
+    if not contract_name:
+        raise HTTPException(status_code=422, detail="Contract Name is required.")
+    if not plan_id:
+        raise HTTPException(
+            status_code=422,
+            detail="Select a Support Plan. Every Contract must have exactly one Support Plan.",
+        )
+    plan = db.get(Plan, plan_id)
+    if plan is None or not plan.active:
+        raise HTTPException(status_code=422, detail="Select an existing active Support Plan.")
+
+    normalized_label = " ".join(contract_name.split())
+    normalized_name = normalized_label.casefold()
+    # Store clean spacing consistently; comparisons below still normalize legacy
+    # rows in memory so old records with repeated spaces cannot bypass duplicate checks.
+    if "contract_name" in data:
+        data["contract_name"] = normalized_label
+    # Serialize simultaneous attempts to create the same Customer/Contract Name.
+    if engine.dialect.name == "postgresql":
+        lock_key = f"golden-pride-contract-name:{int(customer_id)}:{normalized_name}"
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+            {"lock_key": lock_key},
+        )
+    # Compare normalized values in Python as well as using the functional index.
+    # This catches legacy names containing repeated internal spaces (e.g. "Gold  Plan")
+    # without deleting or silently rewriting existing contract labels.
+    existing_contracts = db.scalars(
+        select(Contract).where(Contract.customer_id == customer_id)
+    ).all()
+    duplicate_name = any(
+        existing.contract_id != contract_id
+        and " ".join(str(existing.contract_name or "").split()).casefold()
+        == normalized_name
+        for existing in existing_contracts
+    )
+    if duplicate_name:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "This Customer already has a Contract with that name. "
+                "Enter a different Contract Name."
+            ),
+        )
+
+    if project_id:
+        project = db.get(Project, project_id)
+        if project is None:
+            raise HTTPException(status_code=422, detail="Select an existing Project.")
+        if int(project.customer_id) != int(customer_id):
             raise HTTPException(
                 status_code=422,
-                detail=(
-                    "General Email is required because each Customer profile must "
-                    "have a linked Customer login account."
-                ),
+                detail="The selected Project must belong to the same Customer company as the Contract.",
             )
-        return None, False
-
-    existing = db.scalar(select(User).where(func.lower(User.email) == email))
-    if existing:
-        if existing.role != "customer":
+        duplicate_project_contract = db.scalar(
+            select(Contract).where(
+                Contract.project_id == project_id,
+                Contract.contract_id != (contract_id or -1),
+            ).limit(1)
+        )
+        if duplicate_project_contract:
             raise HTTPException(
                 status_code=409,
-                detail=(
-                    "This email address is already used by an Admin or Agent "
-                    "account. Use a different Customer email address."
-                ),
+                detail="This Project already has a Contract. One Project can have only one Contract.",
             )
-        existing.email = email
-        existing.fullname = (
-            str(customer.contact_name or customer.customer_name).strip()
-            or customer.customer_name
-        )
-        existing.active = bool(customer.active)
-        db.flush()
-        return existing, False
-
-    if not create_if_missing:
-        return None, False
-
-    linked_user = User(
-        fullname=str(customer.contact_name or customer.customer_name).strip()
-        or customer.customer_name,
-        email=email,
-        password_hash=hash_password(secrets.token_urlsafe(32)),
-        role="customer",
-        team_id=None,
-        request_type_code=None,
-        notes="Customer login created automatically from the Customers module.",
-        active=bool(customer.active),
-        must_change_password=True,
-    )
-    db.add(linked_user)
-    db.flush()
-    log_action(
-        db,
-        actor,
-        "CREATE",
-        "users",
-        (
-            f"Created Customer login account linked to customer "
-            f"{customer.customer_name} ({email}"
-            f"). A temporary password must be issued by Admin."
-        ),
-        entity_id=linked_user.user_id,
-        entity_label=f"{linked_user.fullname} ({linked_user.email})",
-        changes={
-            "role": {"from": None, "to": "customer"},
-            "customer_email": {"from": None, "to": email},
-        },
-    )
-    return linked_user, True
 
 
 @app.post("/api/{resource}")
@@ -6934,6 +7411,10 @@ def create_resource(
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "create")
+    if resource == "contacts":
+        payload = normalize_contact_payload(payload)
+        if not payload.get("fullname"):
+            raise HTTPException(status_code=422, detail="Contact Name is required.")
     try:
         if resource == "plans":
             normalize_plan_type(payload)
@@ -6944,6 +7425,8 @@ def create_resource(
                 payload["email"] = str(payload["email"]).strip().lower()
             _prepare_user_custom_selections(db, payload)
         data = clean_payload(resource, payload)
+        if resource == "contracts" and "contract_name" in data:
+            data["contract_name"] = " ".join(str(data.get("contract_name") or "").split())
         validate_contact_fields(resource, data)
         validate_record_dates(resource, data)
         user_team_ids = (
@@ -6964,39 +7447,33 @@ def create_resource(
         ) from exc
 
     if resource == "customers":
-        if not data.get("email"):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    "General Email is required because each Customer profile must "
-                    "have a linked Customer login account."
-                ),
+        data["customer_name"] = str(data.get("customer_name") or "").strip()
+        _ensure_customer_name_unique(db, data["customer_name"])
+        customer_email = str(data.get("email") or "").strip().lower()
+        data["email"] = customer_email or None
+        if customer_email:
+            duplicate_customer = db.scalar(
+                select(Customer).where(func.lower(Customer.email) == customer_email)
             )
-        duplicate_customer = db.scalar(
-            select(Customer).where(func.lower(Customer.email) == data["email"])
-        )
-        if duplicate_customer:
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "A Customer profile already exists with this email address. "
-                    "Open that customer record instead of creating a duplicate."
-                ),
-            )
-        existing_user = db.scalar(
-            select(User).where(func.lower(User.email) == data["email"])
-        )
-        if existing_user and existing_user.role != "customer":
-            raise HTTPException(
-                status_code=409,
-                detail=(
-                    "This email address is already used by an Admin or Agent "
-                    "account. Use a different Customer email address."
-                ),
-            )
+            if duplicate_customer:
+                raise HTTPException(
+                    status_code=409,
+                    detail="A Customer company already exists with this General Email.",
+                )
     if resource == "users":
         data["team_id"] = user_team_ids[0] if user_team_ids else None
-        if str(data.get("role", "customer")).lower() == "agent":
+        selected_role = str(data.get("role", "customer")).lower()
+        if selected_role == "customer":
+            customer_id = data.get("customer_id")
+            customer = db.get(Customer, customer_id) if customer_id else None
+            if customer is None or not customer.active:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Select an existing active Customer company for this Customer user.",
+                )
+        else:
+            data["customer_id"] = None
+        if selected_role == "agent":
             request_type_code = str(data.get("request_type_code") or "").strip()
             if not request_type_code or not db.get(ServiceCatalog, request_type_code):
                 raise HTTPException(
@@ -7005,6 +7482,11 @@ def create_resource(
                 )
         else:
             data["request_type_code"] = None
+    if resource == "contracts" and not data.get("plan_id"):
+        raise HTTPException(
+            status_code=422,
+            detail="Select a Support Plan. Every Contract must have exactly one Support Plan.",
+        )
     if resource == "teams":
         service_codes = payload.get("service_codes")
         if service_codes is None:
@@ -7039,6 +7521,8 @@ def create_resource(
         data["plan_type"] = str(data.get("plan_type") or "Standard").strip()
         data["plan_code"] = str(data.get("plan_code") or "").strip().upper() or None
         validate_plan_unique_fields(db, data)
+    if resource == "contracts":
+        validate_contract_relationships(db, data)
     asset_service_codes = payload.get("service_codes") if resource == "assets" else None
     if resource == "tickets" and actor["role"] == "customer":
         cust_id = actor_customer_id(db, actor)
@@ -7143,8 +7627,6 @@ def create_resource(
         data["active"] = True
     model = RESOURCE_MODELS[resource]
     consolidated_tickets: list[tuple[Ticket, str]] = []
-    linked_customer_user_created = False
-    linked_customer_user_id: int | None = None
     if resource == "services":
         data["code_id"] = assign_generated_service_code(db)
     # Asset.asset_tag is non-nullable in the existing schema. Give it a temporary
@@ -7228,28 +7710,6 @@ def create_resource(
                 db.add(TeamServiceLink(team_id=row.team_id, code_id=row.code_id))
         if resource == "services" and row.mapped_team:
             _ensure_service_mapped_team(db, row)
-        if resource == "users" and row.role == "customer":
-            cust = db.scalar(
-                select(Customer).where(func.lower(Customer.email) == row.email.lower())
-            )
-            if not cust:
-                cust = Customer(
-                    customer_name=row.fullname,
-                    email=row.email.lower(),
-                    contact_name=row.fullname,
-                    active=bool(row.active),
-                )
-                db.add(cust)
-            else:
-                # The Customer organization remains the organization name;
-                # the user account's full name is the linked primary contact.
-                cust.contact_name = row.fullname
-                cust.active = bool(row.active)
-        if resource == "customers":
-            linked_user, linked_customer_user_created = ensure_customer_login_account(
-                db, row, actor
-            )
-            linked_customer_user_id = linked_user.user_id if linked_user else None
         row_id = getattr(row, RESOURCE_PK[resource])
         row_label = _entity_label(resource, row, db)
         create_snapshot = _snapshot(row)
@@ -7317,9 +7777,6 @@ def create_resource(
             ),
         ) from exc
     response_data = serialize_row(db, resource, row)
-    if resource == "customers":
-        response_data["linked_user_id"] = linked_customer_user_id
-        response_data["linked_user_created"] = linked_customer_user_created
     if resource == "tickets":
         response_data["consolidated_ticket_count"] = len(consolidated_tickets)
     return jsonable_encoder(response_data)
@@ -7330,6 +7787,39 @@ def resolve_resource_record(db: Session, resource: str, item_ref: str) -> Any | 
     model = RESOURCE_MODELS[resource]
     pk = RESOURCE_PK[resource]
     reference = str(item_ref or "").strip()
+
+    # Human-readable identifiers take precedence over numeric primary-key fallback.
+    # Team names are resolved first so even a numeric-looking team name remains a
+    # valid public identifier.
+    if resource == "contracts":
+        coded_contract = db.scalar(
+            select(Contract).where(
+                func.lower(func.trim(Contract.contract_code)) == reference.casefold()
+            )
+        )
+        if coded_contract is not None:
+            return coded_contract
+    if resource == "plans":
+        coded_plan = db.scalar(
+            select(Plan).where(
+                func.lower(func.trim(Plan.plan_code)) == reference.casefold()
+            )
+        )
+        if coded_plan is not None:
+            return coded_plan
+    if resource == "teams":
+        named_teams = db.scalars(
+            select(Team).where(
+                func.lower(func.trim(Team.team_name)) == reference.casefold()
+            ).limit(2)
+        ).all()
+        if len(named_teams) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail="More than one Support Team has this name. Please make Team names unique.",
+            )
+        if named_teams:
+            return named_teams[0]
 
     # Continue accepting numeric IDs for existing bookmarks and older pages.
     if isinstance(inspect(model).columns[pk].type, Integer):
@@ -7402,19 +7892,131 @@ def resolve_resource_record(db: Session, resource: str, item_ref: str) -> Any | 
     return db.get(model, reference)
 
 
+@app.get("/api/assets/{asset_ref}/maintenance-history")
+def get_asset_maintenance_history(
+    asset_ref: str,
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, Any]:
+    """Return the selected Asset and its linked service/ticket maintenance history.
+
+    Customer access is restricted to active Assets and Tickets belonging to the
+    authenticated Customer company. Agents only see maintenance Tickets they may
+    already access through their assigned/team queue.
+    """
+    check_resource_access("assets", actor, "read")
+    asset = resolve_resource_record(db, "assets", asset_ref)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found.")
+
+    if actor.get("role") == "customer":
+        customer_id = actor_customer_id(db, actor)
+        if (
+            not asset.active
+            or customer_id is None
+            or asset.customer_id != customer_id
+        ):
+            raise HTTPException(status_code=404, detail="Asset not found.")
+
+    services = []
+    service_links = db.scalars(
+        select(AssetServiceLink).where(AssetServiceLink.asset_id == asset.asset_id)
+    ).all()
+    for link in service_links:
+        service = db.get(ServiceCatalog, link.code_id)
+        if service is None:
+            continue
+        if actor.get("role") == "customer" and (
+            not service.active or not service.customer_visible
+        ):
+            continue
+        services.append({"code_id": service.code_id, "name": service.name, "category": service.category})
+
+    ticket_query = select(Ticket).where(Ticket.asset_id == asset.asset_id)
+    if actor.get("role") == "customer":
+        ticket_query = ticket_query.where(
+            Ticket.customer_id == asset.customer_id,
+            Ticket.active.is_(True),
+        )
+    tickets = db.scalars(
+        ticket_query.order_by(Ticket.created_at.desc(), Ticket.ticket_id.desc())
+    ).all()
+
+    history = []
+    for ticket in tickets:
+        if actor.get("role") == "agent" and not _agent_can_access_ticket(db, ticket, actor):
+            continue
+        service = db.get(ServiceCatalog, ticket.service_code) if ticket.service_code else None
+        team = db.get(Team, ticket.team_id) if ticket.team_id else None
+        entry = {
+            "ticket_code": ticket.ticket_code or f"TKT-{ticket.ticket_id}",
+            "subject": ticket.subject,
+            "description": ticket.description or "",
+            "service_name": service.name if service else (ticket.type or "Service request"),
+            "team_name": team.team_name if team else "",
+            "priority": ticket.priority,
+            "created_at": ticket.created_at.isoformat(timespec="seconds") if ticket.created_at else None,
+            "updated_at": ticket.updated_at.isoformat(timespec="seconds") if ticket.updated_at else None,
+        }
+        if actor.get("role") != "customer":
+            entry["status"] = ticket.status
+        history.append(entry)
+
+    asset_payload = serialize_row(db, "assets", asset)
+    if actor.get("role") == "customer":
+        asset_payload.pop("active", None)
+        # Keep the asset information card consistent with the customer-visible
+        # service list; do not leak inactive or staff-only catalog entries through
+        # the convenience service_names field populated by serialize_row().
+        asset_payload["service_code_ids"] = [item["code_id"] for item in services]
+        asset_payload["service_names"] = ", ".join(item["name"] for item in services) or "—"
+    return jsonable_encoder(
+        {
+            "asset": asset_payload,
+            "services": services,
+            "maintenance_history": history,
+        }
+    )
+
+
 @app.get("/api/{resource}/{item_id}")
 def get_resource(
     resource: str,
     item_id: str,
     db: Session = DB_SESSION_DEPENDENCY,
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+    customer_id: int | None = Query(default=None, ge=1),
+    company_id: int | None = Query(default=None, ge=1),
+    customer_ids: str | None = None,
+    # Backward compatibility for existing Contacts detail links using `customer=`.
+    customer: int | None = None,
 ) -> dict[str, Any]:
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "read")
+    if (customer_id is not None or company_id is not None or customer_ids is not None) and resource != "contacts":
+        raise HTTPException(
+            status_code=422,
+            detail="Customer/company filtering is supported only for Contacts.",
+        )
+    if customer is not None and customer_id is not None and customer != customer_id:
+        raise HTTPException(status_code=422, detail="customer and customer_id must identify the same company.")
+    if customer is not None and company_id is not None and customer != company_id:
+        raise HTTPException(status_code=422, detail="customer and company_id must identify the same company.")
+    contact_customer_ids = _parse_contact_customer_ids(
+        customer_id if customer_id is not None else customer,
+        company_id,
+        customer_ids,
+    )
+    if resource == "contacts":
+        _require_single_contact_company(contact_customer_ids)
     row = resolve_resource_record(db, resource, item_id)
-    if not row or (actor["role"] != "admin" and not bool(getattr(row, "active", True))):
+    if not row or (actor["role"] == "customer" and not bool(getattr(row, "active", True))):
         raise HTTPException(status_code=404, detail="Record not found.")
+    if resource == "contacts" and contact_customer_ids is not None:
+        _validate_contact_company_group(db, contact_customer_ids, actor)
+        if row.customer_id not in contact_customer_ids:
+            raise HTTPException(status_code=404, detail="Contact not found in this Customer company.")
     if (
         actor["role"] == "agent"
         and resource == "tickets"
@@ -7433,12 +8035,29 @@ def get_resource(
             raise HTTPException(
                 status_code=403, detail="You can only view your own assets."
             )
+        if resource in {"projects", "contracts"} and row.customer_id != cust_id:
+            raise HTTPException(status_code=404, detail="Record not found.")
+        if resource == "plans":
+            has_customer_contract = db.scalar(
+                select(Contract.contract_id).where(
+                    Contract.customer_id == cust_id,
+                    Contract.plan_id == row.plan_id,
+                ).limit(1)
+            )
+            if not has_customer_contract:
+                raise HTTPException(status_code=404, detail="Support Plan not found.")
         if resource == "services" and not row.customer_visible:
             raise HTTPException(status_code=404, detail="Service not found.")
-    return jsonable_encoder(serialize_row(db, resource, row))
+    serialized = serialize_row(db, resource, row)
+    if actor.get("role") == "customer":
+        serialized.pop("active", None)
+        if resource == "projects":
+            serialized.pop("status", None)
+    return jsonable_encoder(serialized)
 
 
 @app.put("/api/{resource}/{item_id}")
+@app.patch("/api/{resource}/{item_id}")
 def update_resource(
     resource: str,
     item_id: str,
@@ -7451,6 +8070,20 @@ def update_resource(
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "update")
+    if resource == "contacts":
+        payload = normalize_contact_payload(payload)
+        if actor.get("role") == "agent":
+            allowed_contact_fields = {
+                "fullname", "contact_name", "full_name", "name",
+                "department", "job_title", "position", "contact_position",
+                "email", "phone", "type", "contact_type", "note",
+            }
+            unexpected = set(payload) - allowed_contact_fields
+            if unexpected:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Agents may update Contact Name, Department, Position, Email, Phone, Contact Type and Notes only. Company assignment is Admin-only.",
+                )
     row = resolve_resource_record(db, resource, item_id)
     if not row or (actor["role"] != "admin" and not bool(getattr(row, "active", True))):
         raise HTTPException(status_code=404, detail="Record not found.")
@@ -7582,16 +8215,33 @@ def update_resource(
                 status_code=422,
                 detail="Select an existing Service Catalog item for this Support Team.",
             )
-    old_customer_email = row.email if resource == "customers" else None
     previous_ticket_status = row.status if resource == "tickets" else None
     previous_ticket_assigned = row.assigned if resource == "tickets" else None
     data = clean_payload(resource, payload, row)
+    if resource == "contracts" and "contract_name" in data:
+        data["contract_name"] = " ".join(str(data.get("contract_name") or "").split())
     validate_contact_fields(resource, data)
     validate_record_dates(resource, data, row)
+    if resource == "customers" and "customer_name" in data:
+        data["customer_name"] = str(data.get("customer_name") or "").strip()
+        _ensure_customer_name_unique(db, data["customer_name"], row.customer_id)
     if resource == "users":
         data["team_id"] = user_team_ids[0] if user_team_ids else None
-        if str(data.get("role", row.role)).lower() != "agent":
+        selected_role = str(data.get("role", row.role)).lower()
+        if selected_role == "customer":
+            customer_id = data.get("customer_id", row.customer_id)
+            customer = db.get(Customer, customer_id) if customer_id else None
+            if customer is None or not customer.active:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Select an existing active Customer company for this Customer user.",
+                )
+            data["customer_id"] = customer.customer_id
+        else:
+            data["customer_id"] = None
             data["request_type_code"] = None
+    if resource == "contracts":
+        validate_contract_relationships(db, data, row)
     if resource == "tickets":
         sync_ticket_contract_links(db, data, row)
     if resource == "tickets" and actor["role"] != "customer":
@@ -7606,25 +8256,6 @@ def update_resource(
         changed_fields.append("password (updated)")
     for key, value in data.items():
         setattr(row, key, value)
-    if resource == "customers":
-        linked_user = None
-        if old_customer_email:
-            linked_user = db.scalar(
-                select(User).where(
-                    func.lower(User.email) == old_customer_email.lower(),
-                    User.role == "customer",
-                )
-            )
-        if linked_user:
-            linked_user.fullname = (
-                str(row.contact_name or row.customer_name).strip() or row.customer_name
-            )
-            linked_user.email = (row.email or old_customer_email or "").strip().lower()
-            linked_user.active = bool(row.active)
-        elif row.email:
-            # Older Customer profiles may pre-date automatic login creation.
-            # Link them on the next save rather than leaving the two modules apart.
-            ensure_customer_login_account(db, row, actor, create_if_missing=True)
     if resource == "tickets":
         if actor["role"] == "customer" and str(
             previous_ticket_status or ""
@@ -7669,21 +8300,6 @@ def update_resource(
         )
         if row.mapped_team:
             _ensure_service_mapped_team(db, row)
-    if resource == "users" and row.role == "customer":
-        cust = db.scalar(
-            select(Customer).where(func.lower(Customer.email) == row.email.lower())
-        )
-        if not cust:
-            db.add(
-                Customer(
-                    customer_name=row.fullname,
-                    email=row.email,
-                    contact_name=row.fullname,
-                )
-            )
-        else:
-            cust.customer_name = row.fullname
-            cust.contact_name = row.fullname
     try:
         after_snapshot = _snapshot(row)
         if resource == "users":
@@ -7762,14 +8378,14 @@ def update_resource(
                     dict(actor),
                 )
         elif resource == "customers" and actor.get("role") == "admin" and change_map:
-            customer_user = db.scalar(
+            customer_users = db.scalars(
                 select(User).where(
                     User.role == "customer",
                     User.active.is_(True),
-                    func.lower(User.email) == str(row.email or "").lower(),
+                    User.customer_id == row.customer_id,
                 )
-            )
-            if customer_user:
+            ).all()
+            for customer_user in customer_users:
                 db.add(
                     NotificationItem(
                         user_id=customer_user.user_id,
@@ -7804,15 +8420,13 @@ def toggle_customer_active(
     if not customer:
         raise HTTPException(status_code=404, detail="Customer not found.")
     customer.active = not bool(customer.active)
-    linked_user = None
-    if customer.email:
-        linked_user = db.scalar(
-            select(User).where(
-                User.role == "customer",
-                func.lower(User.email) == customer.email.lower(),
-            )
+    linked_users = db.scalars(
+        select(User).where(
+            User.role == "customer",
+            User.customer_id == customer.customer_id,
         )
-    if linked_user:
+    ).all()
+    for linked_user in linked_users:
         linked_user.active = customer.active
     status_label = "activated" if customer.active else "deactivated"
     log_action(
@@ -7832,6 +8446,61 @@ def toggle_customer_active(
         "customer_id": customer.customer_id,
         "active": bool(customer.active),
         "message": f"Customer {status_label} successfully.",
+    }
+
+
+@app.post("/api/customers/toggle-group-active")
+def toggle_customer_group_active(
+    request: Request,
+    customer_ids: str = Query(...),
+    db: Session = DB_SESSION_DEPENDENCY,
+    actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
+) -> dict[str, Any]:
+    """Toggle every duplicate Customer row represented by one directory company."""
+    admin_only(actor)
+    parsed_ids = _parse_contact_customer_ids(None, None, customer_ids) or []
+    companies = _validate_contact_company_group(db, parsed_ids, actor)
+    target_active = not all(bool(company.active) for company in companies)
+    changed = []
+    try:
+        for company in companies:
+            old_active = bool(company.active)
+            if old_active == target_active:
+                continue
+            company.active = target_active
+            linked_users = db.scalars(
+                select(User).where(
+                    User.role == "customer",
+                    User.customer_id == company.customer_id,
+                )
+            ).all()
+            for linked_user in linked_users:
+                linked_user.active = target_active
+            status_label = "activated" if target_active else "deactivated"
+            log_action(
+                db,
+                actor,
+                "ACTIVATE" if target_active else "DEACTIVATE",
+                "Customers",
+                f"{status_label.title()} customer {company.customer_name}",
+                request=request,
+                entity_id=company.customer_id,
+                entity_label=company.customer_name,
+                changes={"active": {"from": old_active, "to": target_active}},
+            )
+            changed.append(company.customer_id)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {
+        "customer_ids": [company.customer_id for company in companies],
+        "active": target_active,
+        "changed_customer_ids": changed,
+        "message": (
+            f"{len(companies)} Customer record(s) "
+            f"{'activated' if target_active else 'deactivated'} successfully."
+        ),
     }
 
 
@@ -7910,9 +8579,8 @@ def toggle_resource_active(
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, Any]:
     """Activate/deactivate a record without deleting its history or relationships."""
-    admin_only(actor)
-    supported = {
-        "tickets",
+    role = actor.get("role")
+    admin_supported = {
         "contacts",
         "projects",
         "plans",
@@ -7921,7 +8589,14 @@ def toggle_resource_active(
         "contracts",
         "assets",
     }
-    if resource not in supported:
+    agent_supported = {"contacts", "projects", "plans", "services", "contracts", "assets"}
+    if role == "admin":
+        allowed_resources = admin_supported
+    elif role == "agent":
+        allowed_resources = agent_supported
+    else:
+        raise HTTPException(status_code=403, detail="Only Admin and Agent users can change record activation.")
+    if resource not in allowed_resources:
         raise HTTPException(
             status_code=404,
             detail="This resource does not support activation controls.",
@@ -7945,6 +8620,8 @@ def toggle_resource_active(
         )
 
     old_active = bool(row.active)
+    # A Customer may have many active Contracts; the per-Customer duplicate-name
+    # validation is performed on create/update, not on activation.
     row.active = not old_active
     new_active = bool(row.active)
     status_label = "activated" if new_active else "deactivated"
@@ -7960,7 +8637,14 @@ def toggle_resource_active(
         entity_label=label,
         changes={"active": {"from": old_active, "to": new_active}},
     )
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=409,
+            detail=integrity_error_message(exc, resource, "update"),
+        ) from exc
     db.refresh(row)
     return {
         "resource": resource,
@@ -8040,17 +8724,15 @@ def delete_resource(
             select(Ticket.ticket_id).where(or_(*ticket_conditions))
         ).all()
 
-        # A customer portal account is linked to its organization by email.
-        customer_users: list[User] = []
-        if row.email:
-            customer_users = list(
-                db.scalars(
-                    select(User).where(
-                        func.lower(User.role) == "customer",
-                        func.lower(User.email) == row.email.strip().lower(),
-                    )
-                ).all()
-            )
+        # Remove only portal accounts explicitly assigned to this company.
+        customer_users = list(
+            db.scalars(
+                select(User).where(
+                    func.lower(User.role) == "customer",
+                    User.customer_id == customer_id,
+                )
+            ).all()
+        )
         customer_user_ids = [user.user_id for user in customer_users]
 
         reply_conditions = []
@@ -8099,7 +8781,7 @@ def delete_resource(
                 synchronize_session=False
             )
 
-        # Remove the matching customer login account(s), if one exists.
+        # Remove only the Customer users assigned to this company.
         for customer_user in customer_users:
             db.query(UserTeamMembership).filter(
                 UserTeamMembership.user_id == customer_user.user_id
@@ -8129,14 +8811,8 @@ def delete_resource(
             ticket_conditions.append(
                 func.lower(Ticket.assigned) == row.fullname.strip().lower()
             )
-        elif row.role == "customer" and row.email:
-            linked_customer = db.scalar(
-                select(Customer).where(func.lower(Customer.email) == row.email.lower())
-            )
-            if linked_customer:
-                ticket_conditions.append(
-                    Ticket.customer_id == linked_customer.customer_id
-                )
+        elif row.role == "customer" and row.customer_id:
+            ticket_conditions.append(Ticket.customer_id == row.customer_id)
         related_tickets = db.scalars(
             select(Ticket).where(or_(*ticket_conditions))
         ).all()
@@ -8945,7 +9621,7 @@ def _parse_sla_minutes(value: str | None, plan: Plan) -> float | None:
     match = re.search(
         (
             "(\\d+(?:\\.\\d+)?)\\s*(business\\s+days?|days?|d|hours?|hrs?|h|minutes"
-            "?|mins?|m)\\b"
+            "?|mins?|m|seconds?|secs?|s)\\b"
         ),
         raw,
     )
@@ -8971,7 +9647,62 @@ def _parse_sla_minutes(value: str | None, plan: Plan) -> float | None:
         return amount * 24 * 60
     if unit.startswith("hour") or unit.startswith("hr") or unit == "h":
         return amount * 60
+    if unit.startswith("sec") or unit == "s":
+        return amount / 60
     return amount
+
+
+def _sla_target_datetime(
+    start_utc: datetime, duration_value: str | None, plan: Plan
+) -> datetime | None:
+    """Calculate an SLA target using the linked Plan's calendar/business-hours rules.
+
+    The source timestamp is stored as UTC in the database. Returned values are
+    timezone-aware in the Plan's configured timezone for clear portal display.
+    """
+    minutes = _parse_sla_minutes(duration_value, plan)
+    if minutes is None or minutes < 0:
+        return None
+    if start_utc.tzinfo is None:
+        start_utc = start_utc.replace(tzinfo=UTC)
+    else:
+        start_utc = start_utc.astimezone(UTC)
+
+    try:
+        plan_zone = ZoneInfo(plan.time_zone or MYANMAR_TIME_ZONE)
+    except Exception:
+        plan_zone = ZoneInfo(MYANMAR_TIME_ZONE)
+
+    mode = str(plan.sla_mode or "Business hours").strip().lower().replace("×", "x")
+    if "24x7" in mode or "24/7" in mode or "calendar" in mode:
+        return (start_utc + timedelta(minutes=minutes)).astimezone(plan_zone)
+
+    day_start = _parse_clock(plan.business_start_hour, time(9, 0))
+    day_end = _parse_clock(plan.business_end_hour, time(17, 0))
+    # Match the existing elapsed-SLA helper's fallback for overnight/invalid windows.
+    if day_end <= day_start:
+        return (start_utc + timedelta(minutes=minutes)).astimezone(plan_zone)
+
+    working_days = _working_weekdays(plan.working_days)
+    cursor = start_utc.astimezone(plan_zone)
+    remaining = float(minutes)
+    # A bounded guard prevents malformed plans from causing an endless loop.
+    for _ in range(36600):
+        current_day = cursor.date()
+        if current_day.weekday() in working_days:
+            window_start = datetime.combine(current_day, day_start).replace(tzinfo=plan_zone)
+            window_end = datetime.combine(current_day, day_end).replace(tzinfo=plan_zone)
+            if cursor < window_start:
+                cursor = window_start
+            available = max(0.0, (window_end - cursor).total_seconds() / 60.0)
+            if available > 0:
+                if remaining <= available:
+                    return (cursor + timedelta(minutes=remaining)).astimezone(plan_zone)
+                remaining -= available
+
+        next_day = current_day + timedelta(days=1)
+        cursor = datetime.combine(next_day, day_start).replace(tzinfo=plan_zone)
+    return None
 
 
 def _parse_clock(value: str | None, fallback: time) -> time:
@@ -9670,6 +10401,87 @@ _email_retry_task: asyncio.Task | None = None
 _scheduled_ticket_event_task: asyncio.Task | None = None
 
 
+def repair_legacy_contract_one_to_one_links(
+    db: Session,
+) -> dict[str, list[tuple[int, int]]]:
+    """Repair only duplicate Project links; preserve multiple Customer Contracts.
+
+    The lowest Contract ID retains a duplicated Project link. Every Contract row
+    remains active/inactive exactly as it was. Multiple Contracts per Customer are
+    valid; duplicate names are rejected on future writes and indexed when existing
+    data permits a safe unique index.
+    """
+    contracts = db.scalars(select(Contract).order_by(Contract.contract_id.asc())).all()
+    repaired: dict[str, list[tuple[int, int]]] = {"project_id": []}
+
+    retained_project_links: dict[int, int] = {}
+    for contract in contracts:
+        project_id = contract.project_id
+        if project_id is None:
+            continue
+        if project_id not in retained_project_links:
+            retained_project_links[project_id] = contract.contract_id
+            continue
+        repaired["project_id"].append((contract.contract_id, int(project_id)))
+        contract.project_id = None
+
+    if any(repaired.values()):
+        db.flush()
+    return repaired
+
+
+def ensure_contract_relationship_indexes(bind: Any) -> None:
+    """Allow many Contracts per Customer; prevent same-name duplicates per Customer.
+
+    Remove the old one-active-Contract-per-Customer index and the obsolete unique
+    Support Plan index. Keep the one-Contract-per-Project index. The normalized
+    Customer/Contract Name index is created only when existing rows are duplicate-
+    free; otherwise preserve legacy rows and rely on transactional API validation
+    until an administrator resolves the pre-existing duplicates.
+    """
+    with bind.begin() as conn:
+        conn.execute(text("DROP INDEX IF EXISTS ux_contracts_customer_active"))
+        conn.execute(text("DROP INDEX IF EXISTS ux_contracts_plan_id"))
+        conn.execute(
+            text(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ux_contracts_project_id "
+                "ON contracts (project_id) WHERE project_id IS NOT NULL"
+            )
+        )
+        existing_names = conn.execute(
+            text("SELECT customer_id, contract_name FROM contracts")
+        ).all()
+        grouped_names: dict[tuple[int, str], list[str]] = {}
+        for customer_id, contract_name in existing_names:
+            normalized_name = " ".join(str(contract_name or "").split()).casefold()
+            grouped_names.setdefault((int(customer_id), normalized_name), []).append(
+                str(contract_name or "")
+            )
+        duplicate = next(
+            (
+                (customer_id, normalized_name, names)
+                for (customer_id, normalized_name), names in grouped_names.items()
+                if len(names) > 1
+            ),
+            None,
+        )
+        if duplicate:
+            logger.warning(
+                "Could not add ux_contracts_customer_contract_name because existing "
+                "Contracts contain duplicate names for one Customer. Existing rows "
+                "were preserved; API validation will prevent new duplicates. "
+                "Duplicate group: customer_id=%s, normalized_name=%s, names=%s",
+                duplicate[0], duplicate[1], duplicate[2],
+            )
+        else:
+            conn.execute(
+                text(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS ux_contracts_customer_contract_name "
+                    "ON contracts (customer_id, lower(trim(contract_name)))"
+                )
+            )
+
+
 def migrate_legacy_schema() -> None:
     """Add fields introduced after existing installations were created."""
     inspector = inspect(engine)
@@ -9690,12 +10502,18 @@ def migrate_legacy_schema() -> None:
         if "last_heartbeat_at" not in auth_session_columns:
             with engine.begin() as conn:
                 conn.execute(
-                    text("ALTER TABLE auth_sessions ADD COLUMN last_heartbeat_at TIMESTAMP")
+                    text(
+                        "ALTER TABLE auth_sessions ADD COLUMN "
+                        "last_heartbeat_at TIMESTAMP"
+                    )
                 )
         if "close_requested_at" not in auth_session_columns:
             with engine.begin() as conn:
                 conn.execute(
-                    text("ALTER TABLE auth_sessions ADD COLUMN close_requested_at TIMESTAMP")
+                    text(
+                        "ALTER TABLE auth_sessions ADD COLUMN "
+                        "close_requested_at TIMESTAMP"
+                    )
                 )
         # Existing authenticated sessions remain valid after migration; their last
         # known activity is the best initial heartbeat timestamp available.
@@ -9765,6 +10583,32 @@ def migrate_legacy_schema() -> None:
                 )
     if "users" in inspector.get_table_names():
         existing = {col["name"] for col in inspector.get_columns("users")}
+        if "customer_id" not in existing:
+            with engine.begin() as conn:
+                fk_clause = (
+                    " REFERENCES customers(customer_id) ON DELETE SET NULL"
+                    if engine.dialect.name == "postgresql"
+                    else ""
+                )
+                conn.execute(
+                    text("ALTER TABLE users ADD COLUMN customer_id INTEGER" + fk_clause)
+                )
+                # One-time safe legacy link: attach only a unique matching company
+                # by email. Ambiguous or missing matches are deliberately left blank.
+                conn.execute(
+                    text(
+                        "UPDATE users SET customer_id = ("
+                        "SELECT MIN(customers.customer_id) FROM customers "
+                        "WHERE LOWER(customers.email) = LOWER(users.email) "
+                        "AND (SELECT COUNT(*) FROM customers c2 "
+                        "WHERE LOWER(c2.email) = LOWER(users.email)) = 1) "
+                        "WHERE LOWER(users.role) = 'customer' AND customer_id IS NULL"
+                    )
+                )
+        with engine.begin() as conn:
+            conn.execute(
+                text("CREATE INDEX IF NOT EXISTS ix_users_customer_id ON users (customer_id)")
+            )
         if "must_change_password" not in existing:
             with engine.begin() as conn:
                 conn.execute(
@@ -9828,6 +10672,9 @@ def migrate_legacy_schema() -> None:
                 )
     if "tickets" in inspector.get_table_names():
         existing = {col["name"] for col in inspector.get_columns("tickets")}
+        if "attachment_reference" in existing and engine.dialect.name == "postgresql":
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE tickets ALTER COLUMN attachment_reference TYPE TEXT"))
         with engine.begin() as conn:
             if "team_id" not in existing:
                 conn.execute(
@@ -9914,6 +10761,32 @@ def migrate_legacy_schema() -> None:
                         "'vvip' THEN 'VVIP' ELSE 'Standard' END"
                     )
                 )
+    if "contracts" in inspect(engine).get_table_names():
+        # Support Plans are reusable. A Customer may have multiple active Contracts;
+        # duplicate Contract Names within that Customer are rejected on writes.
+        # Preserve all Contract rows and retain the one-Project-per-Contract rule.
+        cleanup_db = SessionLocal()
+        try:
+            repaired_links = repair_legacy_contract_one_to_one_links(cleanup_db)
+            cleanup_db.commit()
+        except Exception:
+            cleanup_db.rollback()
+            logger.exception("Could not repair legacy Contract relationships")
+            raise
+        finally:
+            cleanup_db.close()
+        project_pairs = repaired_links.get("project_id", [])
+        if project_pairs:
+            logger.warning(
+                "Contract migration detached %s duplicate Project link(s); "
+                "retained the earliest Contract ID. Rows preserved: %s",
+                len(project_pairs), project_pairs,
+            )
+        try:
+            ensure_contract_relationship_indexes(engine)
+        except Exception:
+            logger.exception("Could not apply Contract relationship indexes")
+            raise
     # Preserve each Agent's primary team and collapse any older multi-team links to one.
     if "user_team_memberships" in inspect(engine).get_table_names():
         db = SessionLocal()
@@ -9962,6 +10835,7 @@ async def startup() -> None:
     global _daily_summary_task, _email_retry_task, _scheduled_ticket_event_task
     Base.metadata.create_all(bind=engine)
     migrate_legacy_schema()
+    ensure_public_record_codes()
     seed_database()
     # Generate a one-time Admin password on fresh and already-seeded databases.
     ensure_initial_admin_password()
@@ -9969,9 +10843,8 @@ async def startup() -> None:
     # This function is idempotent: it adds missing defaults without replacing custom
     # teams.
     ensure_default_support_teams()
-    # Existing Main 8.0 deployments may still contain active rows written before
-    # restart cleanup was added. Clear those once, without touching account 2FA or
-    # device enrollment, before accepting the first post-upgrade sign-in.
+    # Existing installations may still contain active rows from a previous
+    # process. Clear them before accepting the first post-upgrade sign-in.
     recovery_db = SessionLocal()
     try:
         _recover_auth_sessions_after_upgrade_once(recovery_db)
@@ -9996,9 +10869,9 @@ async def shutdown() -> None:
     _email_retry_task = None
     _scheduled_ticket_event_task = None
 
-    # A normal Ctrl+C / service stop must not leave concurrency locks behind.
+    # A normal Ctrl+C / service stop must not leave stale tab sessions behind.
     # The next run starts clean and every user completes the normal password + 2FA
-    # flow again. This does not erase device binding or authenticator enrollment.
+    # flow again. Authenticator enrollment is retained.
     shutdown_db = SessionLocal()
     try:
         revoked_sessions, discarded_challenges = _revoke_all_active_auth_state(
@@ -10019,6 +10892,194 @@ async def shutdown() -> None:
         )
     finally:
         shutdown_db.close()
+
+
+# Role navigation is bootstrapped from sessionStorage in the current tab.
+# Browser cookies/localStorage are shared across tabs and must never select a
+# user's sidebar or profile. The role value below is display-only; API
+# authorization continues to come from the server-side tab session identified
+# by X-GP-Tab-ID.
+SERVER_SIDEBAR_LINKS: dict[str, list[tuple[str, str, str]]] = {
+    "agent": [
+        ("agent-dashboard.html", "▦", "Dashboard"),
+        ("tickets.html", "▤", "Tickets"),
+        ("customers.html", "♙", "Customers"),
+        ("projects.html", "◈", "Projects"),
+        ("contracts.html", "▣", "Contracts"),
+        ("support-plans.html", "◇", "Support Plans"),
+        ("service-catalog.html", "☷", "Service Catalog"),
+        ("contacts.html", "♧", "Contacts"),
+        ("assets.html", "▧", "Assets"),
+        ("email-notifications.html", "✉", "Email Notifications"),
+    ],
+    "customer": [
+        ("user-dashboard.html", "▦", "Dashboard"),
+        ("my-tickets.html", "▤", "My Tickets"),
+        ("projects.html", "◈", "Projects"),
+        ("contracts.html", "▣", "Contracts"),
+        ("support-plans.html", "◇", "Support Plans"),
+        ("user-service-catalog.html", "☷", "Service Catalog"),
+        ("user-assets.html", "▧", "My Assets"),
+        ("email-notifications.html", "✉", "Email Notifications"),
+    ],
+}
+
+
+def inject_tab_scoped_sidebar_bootstrap(html_content: str) -> str:
+    """Add an early, tab-isolated sidebar/profile bootstrap to a page.
+
+    sessionStorage is scoped to the top-level browser tab, unlike cookies and
+    localStorage. The script runs immediately after the sidebar markup has been
+    parsed, before the main page content, and marks the nav as ready so app.js
+    will not rebuild it later. This is UI-only; each API request is independently
+    authorized against the tab's server-side session.
+    """
+    menu_config = json.dumps(SERVER_SIDEBAR_LINKS, ensure_ascii=False).replace(
+        "</", "<\\/"
+    )
+    bootstrap_script = f"""<script data-gp-tab-sidebar-bootstrap>
+(function () {{
+  'use strict';
+  try {{
+    var role = sessionStorage.getItem('gpRole');
+    if (!['admin', 'agent', 'customer'].includes(role)) return;
+    var sidebar = document.querySelector('.sidebar');
+    var nav = sidebar && sidebar.querySelector('.nav');
+    if (!nav) return;
+
+    var page = (location.pathname.split('/').pop() || 'dashboard').toLowerCase();
+    if (!page.endsWith('.html')) page += '.html';
+    var query = new URLSearchParams(location.search);
+    var recordResource = (query.get('resource') || '').toLowerCase();
+    if (page === 'record-detail.html' && !recordResource) {{
+      var rawQuery = location.search.slice(1);
+      var decodedQuery = '';
+      var clickedContactContextMatches = false;
+      try {{
+        decodedQuery = decodeURIComponent(rawQuery.replace(/\\+/g, '%20'));
+        var contactContext = JSON.parse(sessionStorage.getItem('gpContactRecordContext') || '{{}}');
+        var savedContactRoute = String(contactContext.routeQuery || '');
+        var normalizeRoute = function (value) {{
+          try {{ return decodeURIComponent(String(value || '').replace(/\\+/g, '%20')).normalize('NFKC').replace(/\\s+/g, ' ').trim(); }}
+          catch (_) {{ return String(value || '').replace(/\\s+/g, ' ').trim(); }}
+        }};
+        clickedContactContextMatches = contactContext.resource === 'contacts' &&
+          Boolean(contactContext.id && contactContext.customerId && savedContactRoute) &&
+          normalizeRoute(savedContactRoute) === normalizeRoute(rawQuery);
+      }} catch (_) {{}}
+      if (rawQuery && !rawQuery.includes('=') && !rawQuery.includes('&')) {{
+        if (rawQuery.includes("'s") || clickedContactContextMatches) recordResource = 'contacts';
+        else if (/^CTR-/i.test(decodedQuery)) recordResource = 'contracts';
+        else if (/^SPL-/i.test(decodedQuery)) recordResource = 'plans';
+        else recordResource = 'teams';
+      }}
+    }}
+    var resourcePages = {{
+      tickets: 'tickets.html', customers: 'customers.html', projects: 'projects.html',
+      contracts: 'contracts.html', plans: 'support-plans.html', services: 'service-catalog.html',
+      contacts: 'contacts.html', assets: 'assets.html', users: 'users.html', teams: 'teams.html'
+    }};
+    var aliases = {{
+      'tickets.html': ['ticket-detail.html', 'add-ticket.html'],
+      'customers.html': ['customer-detail.html', 'add-customer.html'],
+      'projects.html': ['project-detail.html', 'add-project.html'],
+      'service-catalog.html': ['add-service.html', 'add-request-type.html'],
+      'contacts.html': ['add-contact.html'],
+      'my-tickets.html': ['user-ticket-detail.html', 'user-create-ticket.html'],
+      'agent-dashboard.html': ['dashboard.html'],
+      'user-dashboard.html': ['dashboard.html']
+    }};
+
+    if (role === 'admin') {{
+      // Admin pages already contain the full Admin menu in their source HTML.
+      // Do not accept a menu serialized by a different tab's cookie.
+      nav.querySelectorAll('a[href="role-user.html"],a[href="role-agent.html"]').forEach(function (a) {{ a.remove(); }});
+      Array.from(nav.querySelectorAll('a[href]')).forEach(function (a) {{
+        var target = (a.getAttribute('href') || '').split(/[?#]/, 1)[0].split('/').pop().toLowerCase();
+        var active = target === page || (aliases[target] || []).includes(page);
+        if (page === 'record-detail.html' && resourcePages[recordResource]) {{
+          active = target === resourcePages[recordResource];
+        }}
+        a.classList.toggle('active', active);
+        if (active) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current');
+      }});
+    }} else {{
+      var config = {menu_config};
+      var links = config[role] || [];
+      nav.replaceChildren();
+      links.forEach(function (item) {{
+        var href = item[0], icon = item[1], label = item[2];
+        var a = document.createElement('a');
+        a.setAttribute('href', href);
+        var target = href.toLowerCase();
+        var active = target === page || (aliases[target] || []).includes(page);
+        if (page === 'record-detail.html' && resourcePages[recordResource]) {{
+          active = target === resourcePages[recordResource];
+        }}
+        if (page === 'dashboard.html' && target === (role === 'agent' ? 'agent-dashboard.html' : 'user-dashboard.html')) active = true;
+        if (active) {{ a.className = 'active'; a.setAttribute('aria-current', 'page'); }}
+        var iconNode = document.createElement('span');
+        iconNode.className = 'nav-icon'; iconNode.textContent = icon;
+        var labelNode = document.createElement('span');
+        labelNode.textContent = label;
+        a.append(iconNode, labelNode);
+        nav.appendChild(a);
+      }});
+    }}
+
+    nav.dataset.gpCachedRole = role;
+    nav.dataset.gpTabRole = role;
+    nav.classList.add('gp-nav-cached');
+    document.documentElement.classList.remove('gp-role-admin', 'gp-role-agent', 'gp-role-customer');
+    document.documentElement.classList.add('gp-role-' + role);
+
+    // Fill the sidebar identity using this tab's cache, never a shared cookie.
+    var profile = sidebar.querySelector('[data-gp-sidebar-profile]');
+    var email = sessionStorage.getItem('gpEmail') || '';
+    var name = sessionStorage.getItem('gpName') || '';
+    if (profile && email) {{
+      var emailNode = profile.querySelector('[data-sidebar-account-email]');
+      var nameNode = profile.querySelector('[data-sidebar-account-name]');
+      var avatar = profile.querySelector('[data-customer-avatar]');
+      if (emailNode) {{ emailNode.textContent = email; emailNode.title = email; }}
+      if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
+      if (avatar) avatar.textContent = (name || email).split(/\\s+/).filter(Boolean).map(function (part) {{ return part.charAt(0); }}).join('').slice(0, 2).toUpperCase() || 'GP';
+      profile.classList.add('gp-profile-cached');
+    }}
+  }} catch (error) {{
+    // Fail closed visually; the API session check will send unauthenticated or
+    // stale tabs back to login without exposing another tab's role.
+  }}
+}})();
+</script>"""
+
+    # Hide the nav until the synchronous bootstrap assigns this tab's role.
+    # visibility preserves sidebar dimensions, avoiding a height/spacing jump.
+    style_tag = (
+        '<style data-gp-tab-sidebar-style>'
+        '.sidebar .nav:not([data-gp-cached-role]){visibility:hidden!important;}'
+        '.sidebar .sidebar-bottom:not(.gp-profile-cached){visibility:hidden!important;}'
+        '</style>'
+    )
+    if "data-gp-tab-sidebar-style" not in html_content:
+        head_match = re.search(r"</head\s*>", html_content, re.IGNORECASE)
+        if head_match:
+            html_content = (
+                html_content[: head_match.start()]
+                + style_tag
+                + html_content[head_match.start() :]
+            )
+
+    if "data-gp-tab-sidebar-bootstrap" not in html_content:
+        aside_pattern = re.compile(r"</aside\s*>", re.IGNORECASE)
+        html_content, replaced = aside_pattern.subn(
+            lambda match: match.group(0) + bootstrap_script,
+            html_content,
+            count=1,
+        )
+        if not replaced:
+            logger.warning("Could not locate sidebar <aside> for tab bootstrap injection")
+    return html_content
 
 
 # Keep the original standalone HTML pages and CSS, now served to the API's origin.
@@ -10051,9 +11112,15 @@ def serve_frontend_page(page_name: str, request: Request) -> Response:
     html_file = (BASE_DIR / f"{page_name}.html").resolve()
     if html_file.is_file() and html_file.parent == base_dir:
         html_content = html_file.read_text(encoding="utf-8")
+        # Never select sidebar/profile markup from cookies: cookies are shared by
+        # every tab on this origin. Inject a synchronous bootstrap that reads only
+        # this tab's sessionStorage after the sidebar markup has been parsed.
+        html_content = inject_tab_scoped_sidebar_bootstrap(html_content)
         # The frontend app.js contains the one and only browser idle monitor.
         # Do not inject a second session-timeout bundle into every page.
-        return Response(content=html_content, media_type="text/html")
+        response = Response(content=html_content, media_type="text/html")
+        response.headers["Cache-Control"] = "private, no-store, no-cache, must-revalidate, max-age=0"
+        return response
 
     raise HTTPException(status_code=404, detail="Page not found.")
 

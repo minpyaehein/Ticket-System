@@ -5,7 +5,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Add support plan | Golden Pride</title>
-  <link rel="stylesheet" href="css/style.css?v=20261210-sidebar-unified-1">
+  <link rel="stylesheet" href="css/style.css?v=20261211-contacts-actions-fouc-2">
+  <script>
+    (function () {
+      try {
+        var role = sessionStorage.getItem('gpRole');
+        if (role === 'admin' || role === 'agent' || role === 'customer') {
+          document.documentElement.classList.add('gp-role-' + role);
+        }
+      } catch (_) {}
+    })();
+  </script>
 </head>
 
 <body>
@@ -37,13 +47,33 @@
           <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
           <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
           <div class="gp-sidebar-actions">
-            <button type="button" class="logout-link gp-sidebar-action" data-reset-my-device>Reset My Device</button>
+            
             <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
             <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
           </div>
         </div>
       </div>
     </aside>
+    <script data-gp-cached-profile-bootstrap>
+      (function () {
+        try {
+          var role = sessionStorage.getItem('gpRole');
+          var email = sessionStorage.getItem('gpEmail') || '';
+          var name = sessionStorage.getItem('gpName') || '';
+          if (!['admin', 'agent', 'customer'].includes(role) || !email) return;
+          var profile = document.querySelector('[data-gp-sidebar-profile]');
+          if (!profile) return;
+          var emailNode = profile.querySelector('[data-sidebar-account-email]');
+          var nameNode = profile.querySelector('[data-sidebar-account-name]');
+          var avatar = profile.querySelector('[data-customer-avatar]');
+          if (emailNode) { emailNode.textContent = email; emailNode.title = email; }
+          if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
+          if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
+          profile.classList.add('gp-profile-cached');
+        } catch (_) {}
+      })();
+    </script>
+
     <main class="main">
       <header class="topbar">
         <div>
@@ -79,11 +109,33 @@
                   data-plan-type-other></div>
               <div class="field "><label>Plan name *</label><input class="input" type="text" required maxlength="160"
                   placeholder="Enter a unique plan name"></div>
-              <div class="field "><label>Response SLA</label><input class="input" type="text" placeholder="e.g. 4 hours"
-                  value="" inputmode="text" title="Negative SLA values are not allowed."></div>
-              <div class="field "><label>Resolution SLA</label><input class="input" type="text"
-                  placeholder="e.g. 1 business day" value="" inputmode="text"
-                  title="Negative SLA values are not allowed."></div>
+              <div class="field">
+                <label for="response-sla-value">Response SLA</label>
+                <div style="display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:8px">
+                  <input id="response-sla-value" class="input" type="number" min="1" max="43200" step="1"
+                    placeholder="e.g. 4" title="Negative SLA values are not allowed.">
+                  <select id="response-sla-unit" class="input" aria-label="Response SLA unit">
+
+                    <option value="minutes">Minutes</option>
+                    <option value="hours" selected>Hours</option>
+                    <option value="days">Days</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="resolution-sla-value">Resolution SLA</label>
+                <div style="display:grid;grid-template-columns:minmax(0,1fr) 112px;gap:8px">
+                  <input id="resolution-sla-value" class="input" type="number" min="1" max="43200" step="1"
+                    placeholder="e.g. 1" title="Negative SLA values are not allowed.">
+                  <select id="resolution-sla-unit" class="input" aria-label="Resolution SLA unit">
+                    <option value="minutes">Minutes</option>
+                    <option value="hours">Hours</option>
+                    <option value="days" selected>Days</option>
+                  </select>
+                </div>
+              </div>
+
               <div class="field "><label>Response Warning %</label><input class="input" type="number" min="0" step="1"
                   inputmode="numeric" placeholder="e.g. 70" value=""></div>
               <div class="field "><label>Response Critical %</label><input class="input" type="number" min="0" step="1"
@@ -100,12 +152,7 @@
 
               <div class="field "><label>Business Start</label><input class="input" type="time" value="09:00"></div>
               <div class="field "><label>Business End</label><input class="input" type="time" value="17:30"></div>
-              <div class="field "><label>Time Zone</label><select class="select">
-                  <option>Asia/Yangon</option>
-                  <option>Asia/Bangkok</option>
-                  <option>UTC</option>
-                  <option>Asia/Singapore</option>
-                </select></div>
+
               <div class="field full"><label>Working Days</label><select class="select">
                   <option value="Monday-Friday">Monday to Saturday</option>
                   <option value="Monday-Sunday">Monday to Sunday</option>
@@ -138,7 +185,7 @@
 
     </main>
   </div>
-  <script src="js/app.js?v=20261210-sidebar-unified-1" defer></script>
+  <script src="js/app.js?v=20261214-public-record-identifiers-2" defer></script>
 </body>
 
 </html>
