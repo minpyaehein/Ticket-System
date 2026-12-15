@@ -6,7 +6,17 @@
     <meta charset="utf-8" />
     <meta content="width=device-width,initial-scale=1" name="viewport" />
     <title>Create ticket | Golden Pride</title>
-    <link href="css/style.css?v=20261210-sidebar-unified-1" rel="stylesheet" />
+    <link href="css/style.css?v=20261211-contacts-actions-fouc-2" rel="stylesheet" />
+  <script>
+    (function () {
+      try {
+        var role = sessionStorage.getItem('gpRole');
+        if (role === 'admin' || role === 'agent' || role === 'customer') {
+          document.documentElement.classList.add('gp-role-' + role);
+        }
+      } catch (_) {}
+    })();
+  </script>
 </head>
 
 <body>
@@ -36,14 +46,33 @@
                     <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
                     <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
                     <div class="gp-sidebar-actions">
-                        <button type="button" class="logout-link gp-sidebar-action" data-reset-my-device>Reset My
-                            Device</button>
+                        
                         <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
                         <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
                     </div>
                 </div>
             </div>
         </aside>
+    <script data-gp-cached-profile-bootstrap>
+      (function () {
+        try {
+          var role = sessionStorage.getItem('gpRole');
+          var email = sessionStorage.getItem('gpEmail') || '';
+          var name = sessionStorage.getItem('gpName') || '';
+          if (!['admin', 'agent', 'customer'].includes(role) || !email) return;
+          var profile = document.querySelector('[data-gp-sidebar-profile]');
+          if (!profile) return;
+          var emailNode = profile.querySelector('[data-sidebar-account-email]');
+          var nameNode = profile.querySelector('[data-sidebar-account-name]');
+          var avatar = profile.querySelector('[data-customer-avatar]');
+          if (emailNode) { emailNode.textContent = email; emailNode.title = email; }
+          if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
+          if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
+          profile.classList.add('gp-profile-cached');
+        } catch (_) {}
+      })();
+    </script>
+
         <main class="main">
             <header class="topbar">
                 <div>
@@ -128,8 +157,10 @@
 
                             <div class="field full"><label>DESCRIPTION</label><textarea class="textarea"
                                     placeholder="Describe the issue or request"></textarea></div>
-                            <div class="field full"><label>ATTACHMENT REFERENCE</label><input class="input"
-                                    placeholder="Optional file name or reference" type="text" /></div>
+                            <div class="field full"><label>File and Photo Upload</label><input class="input"
+                                    type="file" name="ticket_attachments" data-ticket-attachments multiple
+                                    accept="image/*,.pdf,.txt,.csv,.doc,.docx,.xls,.xlsx,.zip" />
+                                <small class="subtitle">Upload files and photos. Maximum 10 MB per file.</small></div>
                         </div>
                         <div class="form-actions"><a class="btn" href="tickets.html">Cancel</a><button
                                 class="btn btn-primary" type="submit">Create ticket</button></div>
@@ -139,7 +170,7 @@
 
         </main>
     </div>
-    <script defer="" src="js/app.js?v=20261210-sidebar-unified-1"></script>
+    <script defer="" src="js/app.js?v=20261211-contacts-actions-fouc-2"></script>
 </body>
 
 </html>

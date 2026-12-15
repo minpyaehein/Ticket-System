@@ -5,7 +5,17 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Ticket details | Golden Pride</title>
-  <link rel="stylesheet" href="css/style.css?v=20261210-sidebar-unified-1">
+  <link rel="stylesheet" href="css/style.css?v=20261214-user-sla-contract-2">
+  <script>
+    (function () {
+      try {
+        var role = sessionStorage.getItem('gpRole');
+        if (role === 'admin' || role === 'agent' || role === 'customer') {
+          document.documentElement.classList.add('gp-role-' + role);
+        }
+      } catch (_) {}
+    })();
+  </script>
 </head>
 
 <body>
@@ -37,13 +47,33 @@
           <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
           <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
           <div class="gp-sidebar-actions">
-            <button type="button" class="logout-link gp-sidebar-action" data-reset-my-device>Reset My Device</button>
+            
             <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
             <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
           </div>
         </div>
       </div>
     </aside>
+    <script data-gp-cached-profile-bootstrap>
+      (function () {
+        try {
+          var role = sessionStorage.getItem('gpRole');
+          var email = sessionStorage.getItem('gpEmail') || '';
+          var name = sessionStorage.getItem('gpName') || '';
+          if (!['admin', 'agent', 'customer'].includes(role) || !email) return;
+          var profile = document.querySelector('[data-gp-sidebar-profile]');
+          if (!profile) return;
+          var emailNode = profile.querySelector('[data-sidebar-account-email]');
+          var nameNode = profile.querySelector('[data-sidebar-account-name]');
+          var avatar = profile.querySelector('[data-customer-avatar]');
+          if (emailNode) { emailNode.textContent = email; emailNode.title = email; }
+          if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
+          if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
+          profile.classList.add('gp-profile-cached');
+        } catch (_) {}
+      })();
+    </script>
+
     <main class="main">
       <header class="topbar">
         <div>
@@ -57,7 +87,7 @@
       </header>
       <div class="breadcrumb"></div>
       <div class="inline" style="justify-content:space-between;margin-bottom:16px">
-        <div class="inline"><span class="badge closed">Closed</span><span class="badge high">High priority</span>
+        <div class="inline"><span class="badge high">High priority</span>
         </div>
         <div class="inline"><a class="btn" href="add-ticket.html">Edit ticket</a><a class="btn" href="#">Print</a></div>
       </div>
@@ -139,10 +169,12 @@
             <div class="card-head">
               <h2>SLA overview</h2>
             </div>
-            <div class="card-body item-list">
-              <div class="item"><span>First response</span><span class="badge closed">Met · 12 min</span></div>
-              <div class="item"><span>Resolution target</span><span class="badge closed">Met · 1h 25m</span></div>
-              <div class="item"><span>Support plan</span><strong>Standard</strong></div>
+            <div class="card-body item-list" data-ticket-sla-overview>
+              <div class="item"><span>First Response Target</span><strong>Loading…</strong></div>
+              <div class="item"><span>Resolution Target</span><strong>Loading…</strong></div>
+              <div class="item"><span>Applied Support Plan</span><strong>No SLA Plan Assigned</strong></div>
+              <div class="item"><span>Configured Response SLA</span><strong>—</strong></div>
+              <div class="item"><span>Configured Resolution SLA</span><strong>—</strong></div>
             </div>
           </section>
         </div>
@@ -150,7 +182,7 @@
 
     </main>
   </div>
-  <script src="js/app.js?v=20261210-sidebar-unified-1" defer></script>
+  <script src="js/app.js?v=20261214-user-sla-contract-2" defer></script>
 </body>
 
 </html>

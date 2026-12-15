@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Project details | Golden Pride</title>
+  <link rel="stylesheet" href="css/style.css?v=20261214-customer-project-assets-3">
+  <script>
+    (function () {
+      try {
+        var role = sessionStorage.getItem('gpRole');
+        if (role === 'admin' || role === 'agent' || role === 'customer') {
+          document.documentElement.classList.add('gp-role-' + role);
+        }
+      } catch (_) {}
+    })();
+  </script>
+</head>
+
+<body>
+  <div class="app">
+    <aside class="sidebar">
+      <a class="brand" href="dashboard.html"><img class="brand-mark" src="golden_pride.png"
+          alt="Golden Pride Logo"><span><strong>Golden
+            Pride</strong><small>Service workspace</small></span></a>
+
+      <nav class="nav"><a href="dashboard.html"><span class="nav-icon">▦</span><span>Dashboard</span></a><a
+          href="tickets.html"><span class="nav-icon">▤</span><span>Tickets</span></a><a href="customers.html"><span
+            class="nav-icon">♙</span><span>Customers</span></a><a href="projects.html" class="active"><span
+            class="nav-icon">◈</span><span>Projects</span></a><a href="contracts.html"><span
+            class="nav-icon">▣</span><span>Contracts</span></a><a href="support-plans.html"><span
+            class="nav-icon">◇</span><span>Support Plans</span></a><a href="service-catalog.html"><span
+            class="nav-icon">☷</span><span>Service Catalog</span></a><a href="contacts.html"><span
+            class="nav-icon">♧</span><span>Contacts</span></a><a href="assets.html"><span
+            class="nav-icon">▧</span><span>Assets</span></a>
+
+        <a href="users.html"><span class="nav-icon">♟</span><span>User Management</span></a><a href="teams.html"><span
+            class="nav-icon">♧</span><span>Teams</span></a><a href="roles-access.html"><span
+            class="nav-icon">⚿</span><span>Roles & Access</span></a><a href="audit-log.html"><span
+            class="nav-icon">≋</span><span>Audit Log</span></a><a href="email-notifications.html"><span
+            class="nav-icon">✉</span><span>Email Notifications</span></a>
+      </nav>
+      <div class="sidebar-bottom gp-sidebar-profile" data-gp-sidebar-profile>
+        <div class="avatar" data-customer-avatar>GP</div>
+        <div class="gp-sidebar-identity">
+          <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
+          <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
+          <div class="gp-sidebar-actions">
+            
+            <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
+            <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
+          </div>
+        </div>
+      </div>
+    </aside>
+    <script data-gp-cached-profile-bootstrap>
+      (function () {
+        try {
+          var role = sessionStorage.getItem('gpRole');
+          var email = sessionStorage.getItem('gpEmail') || '';
+          var name = sessionStorage.getItem('gpName') || '';
+          if (!['admin', 'agent', 'customer'].includes(role) || !email) return;
+          var profile = document.querySelector('[data-gp-sidebar-profile]');
+          if (!profile) return;
+          var emailNode = profile.querySelector('[data-sidebar-account-email]');
+          var nameNode = profile.querySelector('[data-sidebar-account-name]');
+          var avatar = profile.querySelector('[data-customer-avatar]');
+          if (emailNode) { emailNode.textContent = email; emailNode.title = email; }
+          if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
+          if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
+          profile.classList.add('gp-profile-cached');
+        } catch (_) {}
+      })();
+    </script>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">Golden Pride / Service Desk</div>
+          <h1>Project details</h1>
+
+        </div>
+        <div class="top-actions">
+          <a class="btn gp-back-button" href="projects.html">← Back</a>
+          <a class="btn btn-primary" href="add-project.html" data-project-edit>Edit project</a>
+        </div>
+      </header>
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>Project details</h2>
+            <p class="subtitle" data-project-subtitle>Read-only project information.</p>
+          </div>
+        </div>
+        <div class="card-body" data-project-detail>
+          <p class="subtitle">Loading project details…</p>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script src="js/app.js?v=20261214-customer-project-assets-3" defer></script>
+</body>
+
+</html>

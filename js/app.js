@@ -55,18 +55,139 @@
     subtree: true
   });
   const params = new URLSearchParams(location.search);
-  // Public record URLs use a bare identifier after the question mark, e.g.
-  // asset-detail?AST-2026-014, add-project?PRJ-2026-020, or customer-detail?Bobo.
-  // Retain ?id=<number> as a backward-compatible fallback.
+  // Human-readable Contacts URLs. Apostrophes within either name are encoded as
+  // %27, reserving the one literal "'s" sequence as the Customer/Contact separator.
+  const encodeContactNamePart = value => encodeURIComponent(String(value || '').trim())
+    .replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  const decodeContactNamePart = value => decodeURIComponent(String(value || '').replace(/\+/g, '%20'));
+  const contactCompanyUrl = customerName => `contacts?${encodeContactNamePart(customerName)}`;
+  const contactPairQuery = (customerName, contactName) =>
+    `${encodeContactNamePart(customerName)}'s${encodeContactNamePart(contactName)}`;
+  const contactRecordUrl = (customerName, contactName) =>
+    `record-detail?${contactPairQuery(customerName, contactName)}`;
+  const contactEditUrl = (customerName, contactName) =>
+    `add-contact?${contactPairQuery(customerName, contactName)}`;
+  const encodePublicQueryValue = value => encodeURIComponent(String(value || '').trim())
+    .replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
+  const rawRouteQuery = location.search.startsWith('?') ? location.search.slice(1) : '';
+  const decodeBareRouteReference = () => {
+    if (!rawRouteQuery || rawRouteQuery.includes('=') || rawRouteQuery.includes('&')) return '';
+    try { return decodeURIComponent(rawRouteQuery.replace(/\+/g, '%20')).trim(); }
+    catch (_) { return ''; }
+  };
+  const bareRouteReference = decodeBareRouteReference();
+  const decodeBareContactCompanyName = () => {
+    if (!rawRouteQuery || rawRouteQuery.includes('=') || rawRouteQuery.includes('&')) return '';
+    try { return decodeContactNamePart(rawRouteQuery); } catch (_) { return ''; }
+  };
+  const parseContactPairRoute = () => {
+    if (!rawRouteQuery || rawRouteQuery.includes('=') || rawRouteQuery.includes('&')) return null;
+    const separator = rawRouteQuery.indexOf("'s");
+    if (separator <= 0 || rawRouteQuery.indexOf("'s", separator + 2) !== -1) return null;
+    try {
+      const customerName = decodeContactNamePart(rawRouteQuery.slice(0, separator));
+      const contactName = decodeContactNamePart(rawRouteQuery.slice(separator + 2));
+      return customerName && contactName ? { customerName, contactName } : null;
+    } catch (_) { return null; }
+  };
+  const contactCompanyNameFromRoute = file === 'contacts.html' ? decodeBareContactCompanyName() : '';
+  const contactFormCompanyNameFromRoute = file === 'add-contact.html' && !parseContactPairRoute()
+    ? decodeBareContactCompanyName() : '';
+  const contactRecordNameRoute = ['record-detail.html', 'add-contact.html'].includes(file)
+    ? parseContactPairRoute() : null;
+  const contactFormNameRoute = file === 'add-contact.html' ? contactRecordNameRoute : null;
+  // Public Contacts URLs use readable company/contact names. Numeric IDs remain
+  // only as internal tab-scoped lookup context and legacy-link compatibility;
+  // newly generated Contacts links never expose IDs or resource parameters.
+  const contactCompanyStorageKey = 'gpContactsSelectedCustomerId';
+  const contactRecordStorageKey = 'gpContactRecordContext';
+  const contactFormStorageKey = 'gpContactFormContext';
+  const readContactContext = key => {
+    try { return JSON.parse(sessionStorage.getItem(key) || '{}') || {}; }
+    catch (_) { return {}; }
+  };
+  const writeContactContext = (key, value) => {
+    try { sessionStorage.setItem(key, JSON.stringify(value || {})); }
+    catch (_) { }
+  };
+  const readContactCompanyId = () => {
+    try { return String(sessionStorage.getItem(contactCompanyStorageKey) || ''); }
+    catch (_) { return ''; }
+  };
+  const writeContactCompanyId = value => {
+    try {
+      if (value) sessionStorage.setItem(contactCompanyStorageKey, String(value));
+      else sessionStorage.removeItem(contactCompanyStorageKey);
+    } catch (_) { }
+  };
+  const legacyContactCompanyId = params.get('customer_id') || params.get('customer') || '';
+  let legacyContactsUrl = false;
+  if (file === 'contacts.html' && legacyContactCompanyId) {
+    writeContactCompanyId(legacyContactCompanyId);
+    legacyContactsUrl = true;
+  }
+  if (file === 'add-contact.html' && (params.get('id') || legacyContactCompanyId)) {
+    writeContactContext(contactFormStorageKey, {
+      contactId: params.get('id') || '',
+      customerId: legacyContactCompanyId || readContactCompanyId()
+    });
+    legacyContactsUrl = true;
+  }
+  if (file === 'record-detail.html' && String(params.get('resource') || '').toLowerCase() === 'contacts' && params.get('id')) {
+    writeContactContext(contactRecordStorageKey, {
+      resource: 'contacts',
+      id: params.get('id'),
+      customerId: legacyContactCompanyId || readContactCompanyId()
+    });
+    legacyContactsUrl = true;
+  }
+  if (legacyContactsUrl && window.history?.replaceState) {
+    // Preserve the current clean page path and optional hash; never leave the
+    // Customer ID or Contact ID in the browser's address bar.
+    window.history.replaceState(window.history.state, '', location.pathname + location.hash);
+  }
+  const contactFormContext = readContactContext(contactFormStorageKey);
+  const contactRecordContext = readContactContext(contactRecordStorageKey);
+  const normalizeRouteQueryForContext = value => {
+    try {
+      return decodeURIComponent(String(value || '').replace(/\+/g, '%20'))
+        .normalize('NFKC').replace(/\s+/g, ' ').trim();
+    } catch (_) {
+      return String(value || '').replace(/\s+/g, ' ').trim();
+    }
+  };
+  // A clicked Contact View action stores its exact public query alongside the
+  // internal tab-scoped IDs. If a browser/proxy normalizes the apostrophe in
+  // the address bar, this lets the detail page retain the Contacts resource
+  // instead of falling through to the generic Support Teams resolver.
+  const contactRecordContextMatchesRoute = file === 'record-detail.html' &&
+    String(contactRecordContext.resource || '').toLowerCase() === 'contacts' &&
+    Boolean(contactRecordContext.id && contactRecordContext.customerId && contactRecordContext.routeQuery) &&
+    normalizeRouteQueryForContext(contactRecordContext.routeQuery) === normalizeRouteQueryForContext(rawRouteQuery);
+  // Public record URLs use a bare human-readable code/name. Numeric IDs remain
+  // accepted only as a backward-compatible fallback for older bookmarks.
   const bareRecordParam = [...params.keys()].find(key => params.get(key) === '') || null;
   const publicPageParam = file === 'asset-detail.html'
     ? (params.get('asset_tag') || bareRecordParam)
-    : file === 'add-project.html'
+    : ['add-project.html', 'project-detail.html'].includes(file)
       ? (params.get('project_code') || bareRecordParam)
-      : file === 'customer-detail.html'
-        ? (params.get('company') || params.get('customer_name') || bareRecordParam)
-        : null;
-  const idParam = params.get('id') || publicPageParam;
+      : file === 'add-contract.html'
+        ? (params.get('contract_code') || bareRecordParam)
+        : file === 'add-support-plan.html'
+          ? (params.get('plan_code') || bareRecordParam)
+          : file === 'add-team.html'
+            ? (params.get('team_name') || bareRecordParam)
+            : file === 'customer-detail.html'
+              ? (params.get('company') || params.get('customer_name') || bareRecordParam)
+              : null;
+  const inferredBareRecordResource = file === 'record-detail.html' && bareRouteReference
+    ? (contactRecordNameRoute || contactRecordContextMatchesRoute ? 'contacts'
+      : /^CTR-/i.test(bareRouteReference) ? 'contracts'
+        : /^SPL-/i.test(bareRouteReference) ? 'plans'
+          : (!params.has('resource') ? 'teams' : ''))
+    : '';
+  const idParam = params.get('id') || publicPageParam ||
+    (file === 'add-contact.html' && !contactFormNameRoute ? String(contactFormContext.contactId || '') : null);
   // Ticket detail pages use the public ticket code in the URL, e.g.
   // user-ticket-detail?TKT-202612-0002. Keep `id` as a legacy fallback.
   const bareTicketCodeParam = [...params.keys()].find(key => /^TKT-/i.test(key) && params.get(key) === '') || null;
@@ -82,10 +203,12 @@
     'ticket-detail.html': 'tickets.html',
     'my-tickets.html': 'my-tickets.html',
     'user-ticket-detail.html': 'my-tickets.html',
-    'user-create-ticket.html': 'user-create-ticket.html',
+    'user-create-ticket.html': 'my-tickets.html',
+    'record-detail.html': 'record-detail.html',
     'add-customer.html': 'customers.html',
     'customer-detail.html': 'customers.html',
     'add-project.html': 'projects.html',
+    'project-detail.html': 'projects.html',
     'add-contract.html': 'contracts.html',
     'add-support-plan.html': 'support-plans.html',
     'add-service.html': 'service-catalog.html',
@@ -98,7 +221,11 @@
     'add-role.html': 'roles-access.html',
     'role-admin.html': 'roles-access.html'
   };
-  const activeNavPage = activePageAliases[file] || file;
+  const recordDetailParent = ({
+    contacts: 'contacts.html', contracts: 'contracts.html', plans: 'support-plans.html',
+    services: 'service-catalog.html', teams: 'teams.html', users: 'users.html'
+  })[String(params.get('resource') || inferredBareRecordResource || (contactRecordNameRoute ? 'contacts' : contactRecordContext.resource) || '').toLowerCase()];
+  const activeNavPage = file === 'record-detail.html' ? (recordDetailParent || file) : (activePageAliases[file] || file);
   document.querySelectorAll('.sidebar .nav a[href]').forEach(link => {
     let target = '';
     try {
@@ -117,6 +244,25 @@
     if (!link || link.hasAttribute('data-logout') || link.target === '_blank') return;
     try {
       const url = new URL(link.getAttribute('href'), location.href);
+      const targetPage = url.pathname.split('/').pop().replace(/\.html$/i, '').toLowerCase();
+      if (targetPage === 'contacts' && file === 'contacts.html') {
+        if (readContactCompanyId()) {
+          event.preventDefault();
+          writeContactCompanyId('');
+          try { sessionStorage.removeItem(contactRecordStorageKey); sessionStorage.removeItem(contactFormStorageKey); } catch (_) { }
+          contactModuleState.selectedCustomerId = '';
+          contactModuleState.searchTerm = '';
+          const searchInput = document.querySelector('main .filters input');
+          if (searchInput) searchInput.value = '';
+          loadList('contacts');
+          return;
+        }
+      } else if (targetPage === 'contacts') {
+        // Entering Contacts from another module always opens the directory,
+        // never a stale company subview left in this tab's previous context.
+        writeContactCompanyId('');
+        try { sessionStorage.removeItem(contactRecordStorageKey); sessionStorage.removeItem(contactFormStorageKey); } catch (_) { }
+      }
       if (url.origin === location.origin && url.pathname === location.pathname && url.search === location.search) {
         event.preventDefault();
       }
@@ -129,13 +275,13 @@
   document.addEventListener('click', markTabNavigationIntent, true);
   document.addEventListener('submit', markTabNavigationIntent, true);
   window.addEventListener('pagehide', () => {
-    try { sessionStorage.setItem(scrollKey, String(window.scrollY)); } catch (_) { }
+    try { sessionStorage.setItem(scrollKey, String(window.scrollY)); const nav = document.querySelector('.sidebar .nav'); if (nav) sessionStorage.setItem('gpSidebarScrollTop', String(nav.scrollTop)); } catch (_) { }
   });
   const homeByRole = { admin: 'admin-dashboard.html', agent: 'agent-dashboard.html', customer: 'user-dashboard.html' };
   const allowedByRole = {
     admin: null,
-    agent: ['agent-dashboard.html', 'dashboard.html', 'tickets.html', 'ticket-detail.html', 'customers.html', 'customer-detail.html', 'projects.html', 'contracts.html', 'support-plans.html', 'service-catalog.html', 'contacts.html', 'assets.html', 'asset-detail.html', 'email-notifications.html', 'change-password.html'],
-    customer: ['user-dashboard.html', 'my-tickets.html', 'user-create-ticket.html', 'user-ticket-detail.html', 'user-service-catalog.html', 'user-assets.html', 'email-notifications.html', 'change-password.html']
+    agent: ['agent-dashboard.html', 'dashboard.html', 'tickets.html', 'ticket-detail.html', 'customers.html', 'customer-detail.html', 'projects.html', 'project-detail.html', 'contracts.html', 'support-plans.html', 'service-catalog.html', 'contacts.html', 'add-contact.html', 'assets.html', 'asset-detail.html', 'email-notifications.html', 'record-detail.html', 'change-password.html'],
+    customer: ['user-dashboard.html', 'my-tickets.html', 'user-create-ticket.html', 'user-ticket-detail.html', 'user-service-catalog.html', 'user-assets.html', 'asset-detail.html', 'projects.html', 'project-detail.html', 'contracts.html', 'support-plans.html', 'record-detail.html', 'email-notifications.html', 'change-password.html']
   };
   const pageResource = {
     'tickets.html': 'tickets', 'my-tickets.html': 'tickets', 'dashboard.html': 'tickets',
@@ -148,16 +294,16 @@
   const customerEditConfig = customerEntityConfig;
   const formConfig = {
     'add-asset.html': { resource: 'assets', redirect: 'assets.html', map: { 'customer': 'customer_id', 'project': 'project_id', 'service catalog': 'service_codes', 'asset tag': 'asset_tag', 'asset name': 'asset_name', 'type': 'type', 'asset status': 'status', 'vendor': 'vendor', 'model': 'model', 'serial number': 'serial_no', 'ip address': 'ip_address', 'note': 'note' } },
-    'add-contact.html': { resource: 'contacts', redirect: 'contacts.html', map: { 'customer': 'customer_id', 'contact no': 'contact_code', 'full name': 'fullname', 'department': 'department', 'job title': 'job_title', 'email': 'email', 'phone': 'phone', 'type': 'type', 'notes': 'note' } },
+    'add-contact.html': { resource: 'contacts', redirect: 'contacts.html', map: { 'customer / company': 'customer_id', 'contact no': 'contact_code', 'contact name': 'fullname', 'department': 'department', 'position': 'job_title', 'email': 'email', 'phone': 'phone', 'contact type': 'type', 'notes': 'note' } },
     'add-contract.html': { resource: 'contracts', redirect: 'contracts.html', map: { 'customer': 'customer_id', 'project': 'project_id', 'contract no': 'contract_code', 'contract name': 'contract_name', 'support plan': 'plan_id', 'start date': 'start_date', 'end date': 'end_date', 'scope / covered service': 'scope' } },
-    'add-user.html': { resource: 'users', redirect: 'users.html', map: { 'full name': 'fullname', 'email': 'email', 'password': 'password', 'role': 'role', 'support team': 'team_ids', 'request type': 'request_type_code', 'notes': 'notes' } },
+    'add-user.html': { resource: 'users', redirect: 'users.html', map: { 'full name': 'fullname', 'email': 'email', 'password': 'password', 'role': 'role', 'customer company': 'customer_id', 'support team': 'team_ids', 'request type': 'request_type_code', 'notes': 'notes' } },
     'add-project.html': { resource: 'projects', redirect: 'projects.html', map: { 'customer': 'customer_id', 'project code': 'project_code', 'project name': 'project_name', 'project manager': 'project_manager', 'project status': 'status', 'start date': 'start_date', 'end date': 'end_date', 'description': 'description' } },
     'add-service.html': { resource: 'services', redirect: 'service-catalog.html', map: { 'code': 'code_id', 'name': 'name', 'category': 'category', 'sort order': 'request_order', 'customer visible': 'customer_visible', 'asset requirements': 'asset_requirement', 'mapped team': 'mapped_team', 'auto assign': 'auto_assign', 'assignment method': 'assignment_method', 'description': 'description' } },
     'add-request-type.html': { resource: 'services', redirect: 'service-catalog.html', map: { 'code': 'code_id', 'name': 'name', 'category': 'category', 'sort order': 'request_order', 'customer visible': 'customer_visible', 'asset requirements': 'asset_requirement', 'mapped team': 'mapped_team', 'auto assign': 'auto_assign', 'assignment method': 'assignment_method', 'description': 'description' } },
     'add-support-plan.html': { resource: 'plans', redirect: 'support-plans.html', map: { 'plan code': 'plan_code', 'plan type': 'plan_type', 'new plan type': 'custom_plan_type', 'plan name': 'plan_name', 'response sla': 'response_sla', 'resolution sla': 'resolution_sla', 'response warning %': 'response_warning', 'response critical %': 'response_critical', 'resolution warning %': 'resolution_warning', 'resolution critical %': 'resolution_critical', 'sla calendar mode': 'sla_mode', 'time zone': 'time_zone', 'business start': 'business_start_hour', 'business end': 'business_end_hour', 'working days': 'working_days', 'escalation level': 'escalation_level', 'remote support': 'remote_support', 'onsite support': 'onsite_support', 'description': 'description' } },
     'add-team.html': { resource: 'teams', redirect: 'teams.html', map: { 'team code': 'team_code', 'team name': 'team_name', 'team members': 'member', 'service catalog': 'service_codes', 'description': 'description' } },
-    'add-ticket.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'customer': 'customer_id', 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'request type': 'service_code', 'support team (optional)': 'team_id', 'subject': 'subject', 'description': 'description', 'status': 'status', 'priority': 'priority', 'asset (optional)': 'asset_id', 'assigned': 'assigned', 'created': 'date', 'due date': 'due_date', 'attachment reference': 'attachment_reference' } },
-    'user-create-ticket.html': { resource: 'tickets', redirect: 'my-tickets.html', map: { 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'service / request type (optional)': 'service_code', 'request category': 'type', 'subject': 'subject', 'description': 'description', 'priority': 'priority', 'related asset (optional)': 'asset_id', 'attachment reference (optional)': 'attachment_reference' } },
+    'add-ticket.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'customer': 'customer_id', 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'request type': 'service_code', 'support team (optional)': 'team_id', 'subject': 'subject', 'description': 'description', 'status': 'status', 'priority': 'priority', 'asset (optional)': 'asset_id', 'assigned': 'assigned', 'created': 'date', 'due date': 'due_date', 'file and photo upload': 'attachment_reference' } },
+    'user-create-ticket.html': { resource: 'tickets', redirect: 'my-tickets.html', map: { 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'service / request type (optional)': 'service_code', 'request category': 'type', 'subject': 'subject', 'description': 'description', 'priority': 'priority', 'related asset (optional)': 'asset_id', 'file and photo upload': 'attachment_reference' } },
     'ticket-detail.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'status': 'status', 'priority': 'priority', 'assigned to': 'assigned', 'due date': 'due_date' }, alwaysUpdate: true },
   };
   function installPasswordVisibilityToggles() {
@@ -344,10 +490,20 @@
     }
   });
   let activeFormConfig = null;
+  let resolvedContactFormRecordId = '';
+  let resolvedContactFormRecord = null;
   let customerEditMode = false;
   let customerEntityMode = false;
   let lookupData = {};
   let loadedRows = {};
+  // Contacts owns a dedicated two-level renderer. Keep its source rows and
+  // search state separate from the generic register-table pipeline.
+  let contactModuleState = {
+    companies: [],
+    contacts: [],
+    selectedCustomerId: '',
+    searchTerm: ''
+  };
 
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const labelKey = label => (label || '').replace(/\*/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -411,49 +567,6 @@
     dialog.querySelector('[data-alert-ok]').focus();
     return dialog;
   }
-  function requestPasswordDialog(message, title = 'Confirm your password', submitLabel = 'Continue') {
-    return new Promise(resolve => {
-      const dialog = document.createElement('dialog');
-      dialog.className = 'gp-confirm-dialog gp-password-confirm-dialog';
-      dialog.innerHTML = `
-        <form class="gp-confirm-content" method="dialog">
-          <h2></h2><p></p>
-          <div class="field"><label for="gp-reset-2fa-password">Current password</label>
-            <input id="gp-reset-2fa-password" class="input" type="password" autocomplete="current-password" required maxlength="300">
-          </div>
-          <div class="gp-confirm-actions">
-            <button type="button" class="btn" data-password-cancel>Cancel</button>
-            <button type="submit" class="btn btn-primary">Reset 2FA</button>
-          </div>
-        </form>`;
-      dialog.querySelector('h2').textContent = title;
-      dialog.querySelector('p').textContent = message;
-      dialog.querySelector('button[type=submit]').textContent = submitLabel;
-      const form = dialog.querySelector('form');
-      const input = dialog.querySelector('input');
-      let settled = false;
-      const finish = value => {
-        if (settled) return;
-        settled = true;
-        try { if (dialog.open) dialog.close(); } catch (_) { }
-        dialog.remove();
-        resolve(value);
-      };
-      form.addEventListener('submit', event => {
-        event.preventDefault();
-        if (!input.value) { input.focus(); return; }
-        finish(input.value);
-      });
-      dialog.querySelector('[data-password-cancel]').addEventListener('click', () => finish(null));
-      dialog.addEventListener('cancel', event => { event.preventDefault(); finish(null); });
-      dialog.addEventListener('close', () => finish(null), { once: true });
-      document.body.appendChild(dialog);
-      if (typeof dialog.showModal === 'function') dialog.showModal();
-      else dialog.setAttribute('open', 'open');
-      input.focus();
-    });
-  }
-
   function confirmDialog(message, title = 'Please confirm') {
     return new Promise(resolve => {
       let dialog = document.getElementById('gp-confirm-dialog');
@@ -578,16 +691,11 @@
     const contentType = response.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await response.json() : await response.text();
     if (!response.ok) {
-      const requestPath = String(url).split('?', 1)[0];
-      // A 401 from these two password-confirmed security actions means the
-      // entered CURRENT PASSWORD was rejected, not that the tab session expired.
-      // Keep the current tab alive so the user can correct the password and retry.
-      const credentialConfirmationFailure = [
-        '/api/auth/device/reset',
-        '/api/auth/2fa/reset'
-      ].includes(requestPath);
+      // No self-service security-reset route is allowed. Admin resets are
+      // performed through the User Management endpoint and this branch needs
+      // no special 401 handling.
       if (response.status === 401 && idleGuardActive &&
-        !String(url).includes('/api/auth/logout') && !credentialConfirmationFailure) {
+        !String(url).includes('/api/auth/logout')) {
         forceSignOut();
       }
       let detail = data && typeof data === 'object'
@@ -622,15 +730,19 @@
   }
   function setSession(user) {
     currentUser = user;
+    hideCustomerRecordStatusPills();
     sessionStorage.setItem('gpRole', user.role);
     sessionStorage.setItem('gpName', user.fullname);
     sessionStorage.setItem('gpEmail', user.email);
     sessionStorage.setItem('gpSignedIn', 'yes');
+    // Sidebar role/profile are tab-scoped in sessionStorage. Never write them
+    // to cookies or localStorage: those stores are shared across Admin, Agent,
+    // and Customer tabs and caused cross-role sidebar leakage.
     startIdleGuard();
   }
   function clearSession() {
     stopIdleGuard();
-    ['gpRole', 'gpName', 'gpEmail', 'gpSignedIn'].forEach(k => sessionStorage.removeItem(k));
+    ['gpRole', 'gpName', 'gpEmail', 'gpSignedIn', contactCompanyStorageKey, contactRecordStorageKey, contactFormStorageKey].forEach(k => sessionStorage.removeItem(k));
   }
   async function initLogin() {
     const form = document.getElementById('login-form');
@@ -646,7 +758,7 @@
         <div id="two-factor-setup-info" hidden>
           <h3>Scan the authenticator QR code</h3>
           <p class="login-sub">Open Google Authenticator, Microsoft Authenticator, or another compatible TOTP app and scan this QR code to add your Golden Pride account.</p>
-          <div class="gp-2fa-qr-wrap"><img id="two-factor-qr" alt="Golden Pride authenticator setup QR code"></div>
+          <div class="gp-2fa-qr-wrap" id="two-factor-qr-wrap"><img id="two-factor-qr" alt="Golden Pride authenticator setup QR code"></div>
           <p class="login-sub">Account: <strong id="two-factor-account"></strong></p>
           <details class="gp-2fa-manual"><summary>Can't scan? Show manual setup key</summary>
             <div class="field"><label for="two-factor-secret">Authenticator setup key</label><input class="input" id="two-factor-secret" readonly autocomplete="off"></div>
@@ -677,26 +789,6 @@
     }
     const showError = message => { errorBox.textContent = message; errorBox.classList.add('show'); };
     const hideError = () => errorBox.classList.remove('show');
-
-    // A successful self-service 2FA reset redirects to login so the user can
-    // enroll a fresh authenticator. Show a durable notice on that page instead
-    // of a toast that disappears during navigation.
-    const resetNoticeUrl = new URL(location.href);
-    if (resetNoticeUrl.searchParams.get('two-factor-reset') === '1') {
-      const notice = document.createElement('div');
-      notice.className = 'gp-security-reset-notice';
-      notice.setAttribute('role', 'status');
-      notice.setAttribute('aria-live', 'polite');
-      notice.textContent = 'Your authenticator was reset successfully. Sign in with your password; Golden Pride will show a new QR code so you can enroll your authenticator again.';
-      Object.assign(notice.style, {
-        margin: '0 0 14px', padding: '12px 14px', borderRadius: '10px',
-        border: '1px solid #b9e2cf', background: '#effaf4', color: '#176b50',
-        fontSize: '13px', lineHeight: '1.5', fontWeight: '600'
-      });
-      errorBox.insertAdjacentElement('beforebegin', notice);
-      resetNoticeUrl.searchParams.delete('two-factor-reset');
-      history.replaceState({}, '', resetNoticeUrl.pathname + resetNoticeUrl.search + resetNoticeUrl.hash);
-    }
 
     const usernameInput = document.getElementById('username');
     const loginButton = form.querySelector('[type="submit"]');
@@ -833,39 +925,38 @@
           password: document.getElementById('password').value,
           device_token: getDeviceToken()
         };
-        let result;
-        try {
-          result = await api('/api/auth/login', {
-            method: 'POST', body: JSON.stringify(credentials)
-          });
-        } catch (loginError) {
-          if (loginError.accountKey) rememberLoginAccountKey(identifier, loginError.accountKey);
-          if (loginError.status !== 409) throw loginError;
-          const takeOver = await confirmDialog(
-            'This account still has an active session. If its previous tab was closed, or you need to move this account to this tab, take over the session? The other session will remain active until you finish two-factor verification.',
-            'Take over existing session'
-          );
-          if (!takeOver) throw loginError;
-          result = await api('/api/auth/login', {
-            method: 'POST', body: JSON.stringify({ ...credentials, takeover: true })
-          });
-        }
+        const result = await api('/api/auth/login', {
+          method: 'POST', body: JSON.stringify(credentials)
+        });
         // The backend clears this account's failure counter as soon as the
         // password is valid. Clear the matching, account-scoped UI countdown too.
         clearLoginCooldown(identifier);
-        if (result.requires_2fa || result.requires_2fa_setup) {
+        const enrollmentVerified = result.two_factor_enabled === true && result.two_factor_verified === true;
+        const isSetup = result.requires_2fa_setup === true && !enrollmentVerified;
+        const isOtpVerification = result.requires_2fa === true || enrollmentVerified;
+        if (isSetup || isOtpVerification) {
           form.hidden = true;
           panel.hidden = false;
-          const isSetup = Boolean(result.requires_2fa_setup);
-          setupInfo.hidden = !isSetup;
-          verifyInfo.hidden = isSetup;
+          const qrWrap = document.getElementById('two-factor-qr-wrap');
+          const qrImage = document.getElementById('two-factor-qr');
+          const secretInput = document.getElementById('two-factor-secret');
+          const accountLabel = document.getElementById('two-factor-account');
           codeInput.value = '';
+          setupInfo.hidden = !isSetup;
+          setupInfo.style.display = isSetup ? '' : 'none';
+          qrWrap.hidden = !isSetup;
+          qrWrap.style.display = isSetup ? '' : 'none';
+          verifyInfo.hidden = isSetup;
           if (isSetup) {
-            verifyInfo.hidden = true;
             const setup = await api('/api/auth/2fa/setup', { method: 'POST' });
-            document.getElementById('two-factor-qr').src = setup.qr_code_data_url;
-            document.getElementById('two-factor-secret').value = setup.secret;
-            document.getElementById('two-factor-account').textContent = setup.account;
+            qrImage.src = setup.qr_code_data_url;
+            secretInput.value = setup.secret;
+            accountLabel.textContent = setup.account;
+          } else {
+            // Existing enrollment is OTP-only: never show or retain an old QR.
+            qrImage.removeAttribute('src');
+            secretInput.value = '';
+            accountLabel.textContent = '';
           }
           codeInput.focus();
         } else {
@@ -902,6 +993,12 @@
     cancelButton.addEventListener('click', async () => {
       try { await api('/api/auth/cancel-2fa', { method: 'POST' }); } catch (_) { }
       panel.hidden = true; form.hidden = false; codeInput.value = '';
+      setupInfo.hidden = true;
+      setupInfo.style.display = 'none';
+      document.getElementById('two-factor-qr-wrap').hidden = true;
+      document.getElementById('two-factor-qr').removeAttribute('src');
+      document.getElementById('two-factor-secret').value = '';
+      document.getElementById('two-factor-account').textContent = '';
       document.getElementById('password').value = '';
       hideError();
     });
@@ -937,6 +1034,8 @@
       markTabNavigationIntent();
       location.replace(`${homeByRole[role]}?denied=${encodeURIComponent(page)}`); return false;
     }
+    document.documentElement.classList.remove('gp-role-admin', 'gp-role-agent', 'gp-role-customer');
+    document.documentElement.classList.add(`gp-role-${role}`);
     configureRoleNavigation(role);
     configureRoleActions(role);
     ensureSidebarProfile();
@@ -950,6 +1049,7 @@
     document.querySelectorAll('[data-customer-email]').forEach(el => { if (el.matches('input,textarea')) el.value = currentUser.email; else el.textContent = currentUser.email; });
     document.querySelectorAll('[data-customer-avatar]').forEach(el => el.textContent = currentUser.fullname.split(/\s+/).map(x => x[0]).join('').slice(0, 2).toUpperCase());
     installSidebarActionHandlers();
+    document.body.classList.add('gp-auth-ready');
     document.querySelectorAll('a[href="dashboard.html"]').forEach(a => a.setAttribute('href', homeByRole[role] || 'dashboard.html'));
     const denied = params.get('denied');
     if (denied) { const box = document.getElementById('access-notice'); if (box) { box.className = 'access-callout'; box.textContent = `Access restricted: your ${role} role does not have permission to open ${denied}.`; } }
@@ -976,52 +1076,21 @@
         return;
       }
 
-      const resetDevice = event.target.closest('[data-reset-my-device]');
-      if (resetDevice) {
-        event.preventDefault();
-        if (resetDevice.disabled || resetDevice.dataset.gpResetBusy === '1') return;
-        const confirmed = await confirmDialog(
-          'This removes the authorized browser-device binding for your account and signs out all your active sessions. Your password and authenticator enrollment will remain unchanged.',
-          'Reset my authorized device'
-        );
-        if (!confirmed) return;
-        const currentPassword = await requestPasswordDialog(
-          'Enter your current Golden Pride password to confirm this device reset.'
-        );
-        if (!currentPassword) return;
-        resetDevice.disabled = true;
-        resetDevice.dataset.gpResetBusy = '1';
-        try {
-          const result = await api('/api/auth/device/reset', {
-            method: 'POST',
-            body: JSON.stringify({ current_password: currentPassword })
-          });
-          toast(result.message || 'Your authorized device was reset. Please sign in again.');
-          clearSession();
-          location.replace('login.html?device-reset=1');
-        } catch (error) {
-          toast(error.message || 'Could not reset this device.', 'error');
-          resetDevice.disabled = false;
-          delete resetDevice.dataset.gpResetBusy;
-        }
-        return;
-      }
 
-      const resetTwoFactor = event.target.closest('[data-reset-my-2fa]');
-      if (resetTwoFactor) {
-        event.preventDefault();
-        if (resetTwoFactor.disabled || resetTwoFactor.dataset.gpResetBusy === '1') return;
-        await resetCurrentUserTwoFactor(resetTwoFactor);
-      }
     });
   }
 
   function configureRoleNavigation(role) {
     const nav = document.querySelector('.sidebar .nav');
-    if (!nav || role === 'admin') {
+    if (!nav) return;
+    if (role === 'admin') {
       document.querySelectorAll('a[href="role-user.html"],a[href="role-agent.html"]').forEach(a => a.remove());
+      nav.dataset.gpCachedRole = role;
+      nav.dataset.gpTabRole = role;
+      nav.classList.add('gp-nav-cached');
       return;
     }
+    if (nav.dataset.gpCachedRole === role) return;
     const agentLinks = [
       ['agent-dashboard.html', '▦', 'Dashboard'], ['tickets.html', '▤', 'Tickets'], ['customers.html', '♙', 'Customers'],
       ['projects.html', '◈', 'Projects'], ['contracts.html', '▣', 'Contracts'], ['support-plans.html', '◇', 'Support Plans'],
@@ -1029,7 +1098,10 @@
     ];
     const customerLinks = [
       ['user-dashboard.html', '▦', 'Dashboard'], ['my-tickets.html', '▤', 'My Tickets'],
-      ['user-create-ticket.html', '＋', 'Create Ticket'], ['user-service-catalog.html', '☷', 'Service Catalog'], ['user-assets.html', '▧', 'My Assets'], ['email-notifications.html', '✉', 'Email Notifications']
+      ['projects.html', '◈', 'Projects'],
+      ['contracts.html', '▣', 'Contracts'], ['support-plans.html', '◇', 'Support Plans'],
+      ['user-service-catalog.html', '☷', 'Service Catalog'], ['user-assets.html', '▧', 'My Assets'],
+      ['email-notifications.html', '✉', 'Email Notifications']
     ];
     const links = role === 'customer' ? customerLinks : agentLinks;
     nav.replaceChildren();
@@ -1039,19 +1111,46 @@
       const aliases = {
         'tickets.html': ['add-ticket.html', 'ticket-detail.html'],
         'customers.html': ['add-customer.html', 'customer-detail.html'],
+        'projects.html': ['add-project.html', 'project-detail.html'],
         'service-catalog.html': ['add-service.html', 'add-request-type.html'],
         'user-create-ticket.html': ['user-create-ticket.html'],
-        'my-tickets.html': ['user-ticket-detail.html'],
+        'my-tickets.html': ['user-ticket-detail.html', 'user-create-ticket.html'],
         'user-dashboard.html': ['dashboard.html'],
         'agent-dashboard.html': ['dashboard.html']
       };
-      if (target === file || (aliases[target] || []).includes(file) || (file === 'dashboard.html' && target === homeByRole[role])) a.className = 'active';
+      if (target === file || (aliases[target] || []).includes(file) || (file === 'record-detail.html' && target === recordDetailParent) || (file === 'dashboard.html' && target === homeByRole[role])) a.className = 'active';
       const i = document.createElement('span'); i.className = 'nav-icon'; i.textContent = icon;
       const name = document.createElement('span'); name.textContent = label;
       a.append(i, name); nav.appendChild(a);
     });
+    nav.dataset.gpCachedRole = role;
+    nav.dataset.gpTabRole = role;
+    nav.classList.add('gp-nav-cached');
   }
   function configureRoleActions(role) {
+    if (role !== 'admin' && file === 'project-detail.html') {
+      document.querySelector('[data-project-edit]')?.remove();
+    }
+    if (role === 'customer') {
+      if (file === 'projects.html') {
+        document.querySelectorAll('.gp-project-status-filter, .gp-project-status-column').forEach(node => node.remove());
+      }
+      // Customers can inspect only their company's projects, contracts and plans.
+      // Hide every mutation shortcut; the API independently rejects mutations.
+      const blockedPages = new Set(['add-project.html', 'add-contract.html', 'add-support-plan.html']);
+      document.querySelectorAll('a[href]').forEach(link => {
+        const raw = (link.getAttribute('href') || '').split(/[?#]/, 1)[0].toLowerCase();
+        if (blockedPages.has(raw)) link.remove();
+      });
+      if (['projects.html', 'contracts.html', 'support-plans.html'].includes(file)) {
+        document.querySelectorAll('a[href],button').forEach(el => {
+          const raw = (el.getAttribute('href') || '').split(/[?#]/, 1)[0].toLowerCase();
+          const label = (el.textContent || '').trim();
+          if (blockedPages.has(raw) || /^(edit|activate|deactivate|delete|add|create)\b/i.test(label)) el.remove();
+        });
+      }
+      return;
+    }
     if (role !== 'agent') return;
     // Agents work tickets assigned to them or routed to their Support Team; ticket creation is reserved for Admins and Customers.
     const blockedPages = new Set(['add-ticket.html',
@@ -1066,15 +1165,6 @@
       // Template editing is not implemented by this version of the backend.
       else if (raw === '#templates' && /^edit( templates)?$/i.test(label)) link.remove();
     });
-    // These registers have no Agent-supported row action; remove the dead column immediately,
-    // even before the API has replaced the page's sample rows.
-    if (['projects.html', 'contracts.html', 'support-plans.html', 'service-catalog.html', 'contacts.html'].includes(file)) {
-      document.querySelectorAll('table').forEach(table => {
-        const heads = [...table.querySelectorAll('thead th')];
-        const index = heads.findIndex(th => /^actions?$/i.test(th.textContent.trim()));
-        if (index >= 0) { heads[index].remove(); table.querySelectorAll('tbody tr').forEach(tr => tr.children[index]?.remove()); }
-      });
-    }
     // Remove only top-bar Add/Create shortcuts; keep the real Add buttons inside page content.
     document.querySelectorAll('.topbar .top-actions a,.topbar .top-actions button').forEach(el => {
       const label = (el.textContent || '').trim().replace(/^\+\s*/, '');
@@ -1146,38 +1236,6 @@
     window.setInterval(loadNotifications, 30000);
   }
 
-  async function resetCurrentUserTwoFactor(button) {
-    if (!button || button.disabled || button.dataset.gpResetBusy === '1') return;
-    const confirmed = await confirmDialog(
-      'This clears your current authenticator secret, disables 2FA, revokes your active sessions, and signs you out. Your next login will show a new QR code.',
-      'Reset my two-factor authentication'
-    );
-    if (!confirmed) return;
-
-    const currentPassword = await requestPasswordDialog(
-      'Enter your current Golden Pride password to confirm this security change.',
-      'Reset my two-factor authentication',
-      'Reset 2FA'
-    );
-    if (!currentPassword) return;
-
-    button.disabled = true;
-    button.dataset.gpResetBusy = '1';
-    try {
-      const result = await api('/api/auth/2fa/reset', {
-        method: 'POST',
-        body: JSON.stringify({ current_password: currentPassword })
-      });
-      clearSession();
-      markTabNavigationIntent();
-      location.replace('login.html?two-factor-reset=1');
-    } catch (error) {
-      toast(error.message || 'Could not reset two-factor authentication. Please try again.', 'error');
-      button.disabled = false;
-      delete button.dataset.gpResetBusy;
-    }
-  }
-
   function ensureSidebarProfile() {
     const sidebar = document.querySelector('.sidebar');
     if (!sidebar) return;
@@ -1221,39 +1279,13 @@
     const actions = document.createElement('div');
     actions.className = 'gp-sidebar-actions';
 
-    const resetDevice = document.createElement('button');
-    resetDevice.type = 'button';
-    resetDevice.className = 'logout-link gp-sidebar-action';
-    resetDevice.dataset.resetMyDevice = '';
-    resetDevice.textContent = 'Reset My Device';
-    resetDevice.setAttribute('aria-label', 'Reset my authorized device');
-    resetDevice.disabled = Boolean(currentUser?.must_change_password);
-    resetDevice.title = resetDevice.disabled
-      ? 'Change your temporary password before using account security actions.'
-      : 'Remove this account’s authorized browser device.';
-
-    const resetTwoFactor = document.createElement('button');
-    resetTwoFactor.type = 'button';
-    resetTwoFactor.className = 'logout-link gp-sidebar-action';
-    // Keep the attribute name identical to the delegated click selector below.
-    // `dataset.resetMy2fa` serializes as data-reset-my2fa (without the second
-    // hyphen), so the selector [data-reset-my-2fa] never matched the button.
-    resetTwoFactor.setAttribute('data-reset-my-2fa', '');
-    resetTwoFactor.textContent = 'Reset 2FA';
-    resetTwoFactor.setAttribute('aria-label', 'Reset my two-factor authentication');
-    // Reset 2FA remains available even when a temporary password change is
-    // pending. The endpoint still requires the current password and only resets
-    // authenticator enrollment; it never changes or bypasses the password flag.
-    resetTwoFactor.disabled = false;
-    resetTwoFactor.title = 'Clear this account’s authenticator enrollment. Current password required.';
-
     const signOut = document.createElement('a');
     signOut.href = 'login.html';
     signOut.className = 'logout-link gp-sidebar-action';
     signOut.dataset.logout = '';
     signOut.textContent = 'Sign Out ↗';
 
-    actions.append(resetDevice, resetTwoFactor, signOut);
+    actions.append(signOut);
     identity.append(email, name, actions);
     profile.replaceChildren(avatar, identity);
     profile.dataset.gpSidebarProfileReady = '1';
@@ -1279,6 +1311,9 @@
       if (!match) { match = document.createElement('option'); match.value = old; match.textContent = oldLabel || old; select.appendChild(match); }
       select.value = old;
     }
+  }
+  function supportPlanOptionLabel(plan) {
+    return `${plan.plan_name || 'Support Plan'} | ${plan.plan_type || '—'} | ${plan.response_sla || '—'} | ${plan.resolution_sla || '—'}`;
   }
   function agentsForTicketPair(teamId, _serviceCode, keepCurrentAssignee = '') {
     // Assignment must stay within the ticket's Support Team. Agents already
@@ -1334,14 +1369,23 @@
     mainForm.querySelectorAll('.field').forEach(field => {
       const label = labelKey(field.querySelector('label')?.textContent || '');
       const select = field.querySelector('select'); if (!select) return;
-      if (label === 'customer') {
+      if (label === 'customer' || label === 'customer company' || label === 'customer / company') {
         // A ticket may be created for any existing customer record; a portal login is not a prerequisite.
         const rows = lookupData.customers || [];
         optionRows(select, rows, 'customer_id', r => r.customer_name, 'Select customer');
+        if (file === 'add-contact.html') {
+          select.required = true;
+          select.setAttribute('aria-required', 'true');
+          const linkedCustomer = params.get('customer') || params.get('customer_id');
+          if (linkedCustomer && [...select.options].some(option => option.value === linkedCustomer)) { select.value = linkedCustomer; select.disabled = true; }
+        }
       }
       else if (label === 'project' || label === 'project (optional)' || label === 'customer/project') optionRows(select, lookupData.projects, 'project_id', r => r.project_name, 'Select project');
       else if (label === 'contract (optional)' || label === 'contract / plan' || label === 'contract / support plan') optionRows(select, lookupData.contracts, 'contract_id', r => `${r.contract_code || 'CON-' + r.contract_id} · ${r.contract_name}`, 'Select contract (optional)');
-      else if ((label === 'support plan' || label === 'support plan (optional)') && !['add-ticket.html', 'user-create-ticket.html'].includes(file)) optionRows(select, lookupData.plans, 'plan_id', r => `${r.plan_name}${r.plan_type ? ' · ' + r.plan_type : ''}`, 'Select support plan');
+      else if ((label === 'support plan' || label === 'support plan (optional)') && !['add-ticket.html', 'user-create-ticket.html'].includes(file)) {
+        // A Support Plan is a reusable template and may be selected by many Contracts.
+        optionRows(select, lookupData.plans, 'plan_id', supportPlanOptionLabel, 'Select support plan');
+      }
       else if (label === 'asset' || label === 'asset (optional)' || label === 'related asset' || label === 'related asset (optional)') optionRows(select, lookupData.assets, 'asset_id', r => `${r.asset_tag} · ${r.asset_name}`, label.startsWith('related') ? 'No asset linked' : 'No asset linked');
       else if (label === 'mapped team') optionRows(select, lookupData.teams, 'team_name', r => r.team_name, 'Select team');
       else if (label === 'support team' || label === 'support team (optional)') optionRows(select, lookupData.teams, 'team_id', r => r.team_name, 'Select team');
@@ -1454,6 +1498,22 @@
       if (!payload.type) payload.type = 'Incident';
       validateTicketSetupBeforeSave(page, payload);
     }
+    if (page === 'add-contract.html') {
+      if (!payload.customer_id) throw new Error('Select a Customer company for this Contract.');
+      if (!payload.plan_id) throw new Error('Select a Support Plan for this Contract.');
+      const contractName = String(payload.contract_name || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase();
+      if (!contractName) throw new Error('Enter a Contract Name.');
+      const currentContract = (lookupData.contracts || []).find(contract =>
+        String(contract.contract_id) === String(idParam || '') ||
+        String(contract.contract_code || '').toLocaleLowerCase() === String(idParam || '').toLocaleLowerCase()
+      );
+      const duplicate = (lookupData.contracts || []).find(contract =>
+        String(contract.customer_id) === String(payload.customer_id) &&
+        String(contract.contract_id) !== String(currentContract?.contract_id || '') &&
+        String(contract.contract_name || '').trim().replace(/\s+/g, ' ').toLocaleLowerCase() === contractName
+      );
+      if (duplicate) throw new Error('This Customer already has a Contract with that name. Enter a different Contract Name.');
+    }
     if (['add-contract.html', 'add-project.html'].includes(page)) {
       const start = payload.start_date || '', end = payload.end_date || '';
       const fields = [...getMainForm().querySelectorAll('.field')];
@@ -1477,12 +1537,13 @@
     const form = getMainForm(); if (!form) return;
     const field = (...labels) => [...form.querySelectorAll('.field')].find(f => labels.includes(labelForField(f)));
     const selectOf = (...labels) => field(...labels)?.querySelector('select');
-    const customerSelect = selectOf('customer', 'ticket');
+    const customerSelect = selectOf('customer', 'customer / company', 'ticket');
     const projectSelect = selectOf('project', 'project (optional)', 'customer/project');
     const contactSelect = selectOf('contact', 'contact (optional)');
     const isTicketForm = ['add-ticket.html', 'user-create-ticket.html'].includes(file);
+    const isContractForm = file === 'add-contract.html';
     const contractSelect = isTicketForm ? selectOf('contract (optional)', 'contract / plan', 'contract / support plan') : null;
-    const planSelect = isTicketForm ? selectOf('support plan', 'support plan (optional)') : null;
+    const planSelect = (isTicketForm || isContractForm) ? selectOf('support plan', 'support plan (optional)') : null;
     const assetSelect = selectOf('asset', 'asset (optional)', 'related asset', 'related asset (optional)');
     const serviceSelect = selectOf('service', 'service / request type', 'service / request type (optional)', 'request type');
     const teamSelect = selectOf('support team', 'support team (optional)');
@@ -1493,10 +1554,33 @@
       return (lookupData.services || []).find(r => String(r.code_id) === value || String(r.name) === value) || null;
     };
     const sync = () => {
+      const currentContract = isContractForm
+        ? (lookupData.contracts || []).find(row =>
+            String(row.contract_id) === String(idParam || '') ||
+            String(row.contract_code || '').toLocaleLowerCase() === String(idParam || '').toLocaleLowerCase()
+          ) || null
+        : null;
+      if (isContractForm && customerSelect) {
+        const previouslySelectedCustomer = String(customerSelect.value || currentContract?.customer_id || '');
+        const availableCustomers = (lookupData.customers || []).filter(customer => customer.active !== false);
+        optionRows(customerSelect, availableCustomers, 'customer_id', row => row.customer_name, 'Select Customer');
+        if (previouslySelectedCustomer && [...customerSelect.options].some(option => option.value === previouslySelectedCustomer)) {
+          customerSelect.value = previouslySelectedCustomer;
+        }
+        const customerField = customerSelect.closest('.field');
+        if (customerField && !customerField.querySelector('[data-contract-customer-rule]')) {
+          const hint = document.createElement('small');
+          hint.className = 'field-hint';
+          hint.dataset.contractCustomerRule = '';
+          hint.textContent = 'A Customer can have multiple Contracts. Contract Name must be unique within that Customer.';
+          customerField.appendChild(hint);
+        }
+      }
       const customerId = String(getCustomerId() || '');
       const projectId = String(projectSelect?.value || '');
       const oldProject = projectSelect?.value || '';
-      const projectRows = (lookupData.projects || []).filter(r => customerId && String(r.customer_id) === customerId);
+      const usedProjectIds = new Set((lookupData.contracts || []).filter(contract => String(contract.contract_id) !== String(currentContract?.contract_id || '')).map(contract => String(contract.project_id || '')).filter(Boolean));
+      const projectRows = (lookupData.projects || []).filter(r => customerId && String(r.customer_id) === customerId && (!isContractForm || !usedProjectIds.has(String(r.project_id)) || String(r.project_id) === String(currentContract?.project_id || '')));
       if (projectSelect) { optionRows(projectSelect, projectRows, 'project_id', r => r.project_name, 'Select customer project'); if (oldProject && [...projectSelect.options].some(o => o.value === oldProject)) projectSelect.value = oldProject; }
 
       if (contactSelect) {
@@ -1512,7 +1596,13 @@
         if (old && [...contractSelect.options].some(o => o.value === old)) contractSelect.value = old;
       }
       const contract = (lookupData.contracts || []).find(r => contractSelect && String(r.contract_id) === String(contractSelect.value)) || null;
-      if (planSelect) {
+      if (planSelect && isContractForm) {
+        const selectedBefore = planSelect.value || String(currentContract?.plan_id || '');
+        // Shared Support Plan templates remain selectable across any number of Contracts.
+        optionRows(planSelect, lookupData.plans || [], 'plan_id', supportPlanOptionLabel, 'Select support plan');
+        if (selectedBefore) planSelect.value = selectedBefore;
+        planSelect.disabled = false;
+      } else if (planSelect) {
         const linkedPlan = (lookupData.plans || []).find(r => contract?.plan_id && String(r.plan_id) === String(contract.plan_id)) || null;
         planSelect.replaceChildren();
         const placeholder = document.createElement('option');
@@ -1522,7 +1612,7 @@
         if (linkedPlan) {
           const option = document.createElement('option');
           option.value = String(linkedPlan.plan_id);
-          option.textContent = `${linkedPlan.plan_name}${linkedPlan.plan_type ? ' · ' + linkedPlan.plan_type : ''}`;
+          option.textContent = supportPlanOptionLabel(linkedPlan);
           planSelect.appendChild(option);
           // A Contract has exactly one linked Support Plan, so select that plan.
           planSelect.value = String(linkedPlan.plan_id);
@@ -1579,8 +1669,8 @@
     const form = getMainForm();
     if (!form) return;
     const fields = [...form.querySelectorAll('.field')];
-    const customerSelect = fields.find(field => labelForField(field) === 'customer')?.querySelector('select');
-    const typeField = fields.find(field => labelForField(field) === 'type');
+    const customerSelect = fields.find(field => ['customer', 'customer / company'].includes(labelForField(field)))?.querySelector('select');
+    const typeField = fields.find(field => ['type', 'contact type'].includes(labelForField(field)));
     const typeSelect = typeField?.querySelector('select');
     if (!customerSelect || !typeSelect) return;
 
@@ -1646,13 +1736,14 @@
     }
     const checkboxes = [...field.querySelectorAll('input[type="checkbox"]')];
     if (checkboxes.length) return checkboxes.length === 1 && checkboxes[0].name !== 'team_ids' ? checkboxes[0].checked : checkboxes.filter(x => x.checked).map(x => x.value);
-    const input = field.querySelector('input,textarea'); return input ? input.value : null;
+    const input = field.querySelector('input,textarea'); if (input?.type === 'file') return ''; return input ? input.value : null;
   }
   function payloadForForm(page, form, cfg) {
     const payload = {};
     form.querySelectorAll('.field').forEach(field => {
       const label = labelForField(field), key = cfg.map[label];
       if (!key) return;
+      if (key === 'attachment_reference' && field.querySelector('input[type="file"][data-ticket-attachments]')) return;
       let value = fieldRawValue(field, page, label);
       if (key === 'customer_visible' || key === 'auto_assign') {
         if (typeof value === 'string') value = ['yes', 'true', 'enabled', '1', 'on'].includes(value.toLowerCase());
@@ -1759,9 +1850,19 @@
     const input = field.querySelector('input,textarea'); if (input) input.value = value;
   }
   async function fillEditForm(cfg) {
-    if (!idParam || !cfg || cfg.alwaysUpdate) return;
+    const contactNameEditRoute = file === 'add-contact.html' ? contactFormNameRoute : null;
+    if ((!idParam && !contactNameEditRoute) || !cfg || cfg.alwaysUpdate) return;
     const form = getMainForm(); if (!form) return;
-    const row = await api(`/api/${cfg.resource}/${encodeURIComponent(idParam)}`);
+    const row = contactNameEditRoute
+      ? await api(`/api/contact-detail-by-name${location.search}`)
+      : await api(`/api/${cfg.resource}/${encodeURIComponent(idParam)}`);
+    if (file === 'add-contact.html' && contactNameEditRoute) {
+      resolvedContactFormRecord = row;
+      resolvedContactFormRecordId = String(row.contact_id || '');
+      writeContactCompanyId(row.customer_id);
+      writeContactContext(contactFormStorageKey, { contactId: resolvedContactFormRecordId, customerId: String(row.customer_id || '') });
+    }
+    if (file === 'add-ticket.html') form.dataset.gpExistingAttachmentReference = String(row.attachment_reference || '');
     form.querySelectorAll('.field').forEach(field => {
       const label = labelForField(field), key = cfg.map[label];
       if (customerEditMode) {
@@ -1840,17 +1941,60 @@
     const title = document.querySelector('h1'); if (title && !title.textContent.toLowerCase().includes('edit')) title.textContent = (file === 'add-ticket.html' ? 'Edit ticket' : `Edit ${title.textContent.trim()}`);
   }
   function actionLink(url, label, cls = 'btn btn-sm') { return `<a class="${cls}" href="${url}">${esc(label)}</a>`; }
+  function recordDetailHref(resource, id, row = null) {
+    if (resource === 'contacts') {
+      const customerId = String(row?.customer_id ?? row?.company_id ?? '');
+      const companyName = String(
+        row?.customer_name ||
+        contactModuleState.companies?.find(company => String(company.customer_id) === customerId)?.customer_name ||
+        ''
+      );
+      const contactName = String(row?.fullname || row?.contact_name || row?.name || '');
+      return companyName && contactName ? contactRecordUrl(companyName, contactName) : 'contacts';
+    }
+    if (resource === 'contracts') return row?.contract_code ? `record-detail?${encodePublicQueryValue(row.contract_code)}` : 'contracts';
+    if (resource === 'plans') return row?.plan_code ? `record-detail?${encodePublicQueryValue(row.plan_code)}` : 'support-plans';
+    if (resource === 'teams') return row?.team_name ? `record-detail?${encodePublicQueryValue(row.team_name)}` : 'teams';
+    const query = new URLSearchParams({ resource: String(resource), id: String(id) });
+    return `record-detail?${query.toString()}`;
+  }
   function activeToggleAction(resource, id, active = true) {
     const label = active === false ? 'Activate' : 'Deactivate';
-    return `<button type="button" class="btn btn-sm" data-toggle-resource-active="${esc(resource)}" data-toggle-id="${esc(id)}" style="${active === false ? 'color:#176b50' : 'color:#b12c44'}">${label}</button>`;
+    const tone = active === false ? 'btn-activate' : 'btn-deactivate';
+    return `<button type="button" class="btn btn-sm ${tone}" data-toggle-resource-active="${esc(resource)}" data-toggle-id="${esc(id)}">${label}</button>`;
   }
-  function rowActions(resource, id, editHref, viewHref = null, viewLabel = 'View', active = true) {
-    if (currentUser.role === 'admin') {
-      const canToggle = !['users', 'customers', 'audit-logs', 'role-permissions'].includes(resource);
-      return `${viewHref ? actionLink(viewHref, viewLabel) : ''} ${editHref ? actionLink(editHref, 'Edit') : ''} ${canToggle ? activeToggleAction(resource, id, active) : ''}`;
+  function customerToggleAction(id, active = true) {
+    const label = active === false ? 'Activate' : 'Deactivate';
+    const tone = active === false ? 'btn-activate' : 'btn-deactivate';
+    return `<button type="button" class="btn btn-sm ${tone}" data-toggle-customer-active="${esc(id)}">${label}</button>`;
+  }
+  function userToggleAction(kind, id, active = true) {
+    const label = active === false ? 'Activate' : 'Deactivate';
+    const tone = active === false ? 'btn-activate' : 'btn-deactivate';
+    const attr = kind === 'admin' ? 'data-toggle-admin-active' : kind === 'agent' ? 'data-toggle-agent-active' : 'data-toggle-customer-active';
+    return `<button type="button" class="btn btn-sm ${tone}" ${attr}="${esc(id)}">${label}</button>`;
+  }
+  function rowActions(resource, id, editHref, viewHref = null, viewLabel = 'View', active = true, row = null) {
+    const detailHref = viewHref || recordDetailHref(resource, id, row);
+    const view = actionLink(detailHref, viewLabel, 'btn btn-sm btn-view');
+    if (currentUser.role === 'admin' || currentUser.role === 'agent') {
+      const adminCanToggle = !['tickets', 'users', 'customers', 'audit-logs', 'role-permissions'].includes(resource);
+      const agentCanToggle = ['contacts', 'projects', 'contracts', 'plans', 'services', 'assets'].includes(resource);
+      const canToggle = currentUser.role === 'admin' ? adminCanToggle : agentCanToggle;
+      let resolvedEditHref = editHref;
+      if (resource === 'contacts' && row) {
+        const customerId = String(row.customer_id ?? row.company_id ?? '');
+        const companyName = String(
+          row.customer_name ||
+          contactModuleState.companies?.find(company => String(company.customer_id) === customerId)?.customer_name ||
+          ''
+        );
+        const contactName = String(row.fullname || row.contact_name || row.name || '');
+        resolvedEditHref = companyName && contactName ? contactEditUrl(companyName, contactName) : null;
+      }
+      return `${view} ${currentUser.role === 'admin' && resolvedEditHref ? actionLink(resolvedEditHref, 'Edit') : ''} ${canToggle ? activeToggleAction(resource, id, active) : ''}`;
     }
-    if (viewHref) return actionLink(viewHref, viewLabel);
-    return '';
+    return view;
   }
   function ticketHref(row) { const target = currentUser.role === 'customer' ? 'user-ticket-detail' : 'ticket-detail'; const ticketRef = row.ticket_code || `TKT-${row.ticket_id}`; return `${target}?${encodeURIComponent(ticketRef)}`; }
   function publicRecordHref(page, publicValue, legacyId) {
@@ -1859,8 +2003,18 @@
   }
   function cellFor(resource, row, header, page) {
     const h = header.toLowerCase().replace(/\s+/g, ' ').trim();
+    if (h === 'status') {
+      if (currentUser?.role === 'customer') {
+        const statusValue = String(row.status ?? (row.active === false ? 'Deactivated' : row.active === true ? 'Active' : '')).trim();
+        if (/^(active|deactivated|inactive|active customer)$/i.test(statusValue)) return '';
+      }
+      const active = resource === 'users'
+        ? !(row.active === false || (row.role === 'customer' && row.customer_active === false))
+        : row.active !== false;
+      return badge(active ? 'Active' : 'Deactivated');
+    }
     if (resource === 'tickets') {
-      if (h.includes('ticket')) return `<a class="ticket-id" href="${ticketHref(row)}">${esc(row.ticket_code || ('TKT-' + row.ticket_id))}</a>`;
+      if (h === 'ticket' || h.includes('ticket no') || h.includes('ticket id') || h.includes('ticket number')) return `<a class="ticket-id" href="${ticketHref(row)}">${esc(row.ticket_code || ('TKT-' + row.ticket_id))}</a>`;
       if (h.includes('customer') && h.includes('project')) return `${esc(row.customer_name)}${row.project_name && row.project_name !== '—' ? `<span class="sub-cell">${esc(row.project_name)}</span>` : ''}`;
       if (h === 'contract' || h.includes('contract / plan') || h.includes('contract /')) return `${esc(row.contract_code || row.contract_name || '—')}${row.plan_name && row.plan_name !== '—' ? `<span class="sub-cell">${esc(row.plan_name)}</span>` : ''}`;
       if (h.includes('request type')) return esc(row.service_name || row.type || '—');
@@ -1871,17 +2025,17 @@
       if (h.includes('support team')) return esc(row.team_name || '—');
       if (h.includes('assigned')) return esc(row.assigned || (currentUser?.role === 'customer' ? 'Service Desk' : 'Unassigned'));
       if (h.includes('created') || h.includes('last updated') || h.includes('updated')) return fmtDate(h.includes('updated') && !h.includes('created') ? row.updated_at : row.date);
-      if (h === 'action' || h === 'actions') return currentUser.role === 'admin' ? `${actionLink(ticketHref(row), 'View')} ${actionLink(`add-ticket.html?id=${encodeURIComponent(row.ticket_id)}`, 'Edit')} ${activeToggleAction('tickets', row.ticket_id, row.active)}` : rowActions('tickets', row.ticket_id, null, ticketHref(row), 'View', row.active);
+      if (h === 'action' || h === 'actions') return rowActions('tickets', row.ticket_id, currentUser.role === 'admin' ? `add-ticket.html?id=${encodeURIComponent(row.ticket_id)}` : null, ticketHref(row), 'View', row.active, row);
     }
     if (resource === 'projects') {
       if (h.includes('customer')) return esc(row.customer_name);
       if (h.includes('project code')) return esc(row.project_code || row.project_id);
-      if (h.includes('project name')) return currentUser.role === 'admin' ? actionLink(publicRecordHref('add-project.html', row.project_code, row.project_id), row.project_name, 'ticket-id') : esc(row.project_name);
+      if (h.includes('project name')) return esc(row.project_name);
       if (h.includes('manager')) return esc(row.project_manager || '—');
       if (h.includes('status')) return badge(row.status);
       if (h.includes('start date')) return fmtDate(row.start_date);
       if (h.includes('end date')) return fmtDate(row.end_date);
-      if (h.includes('action')) return rowActions('projects', row.project_id, publicRecordHref('add-project.html', row.project_code, row.project_id), null, 'View', row.active);
+      if (h.includes('action')) return rowActions('projects', row.project_id, currentUser?.role === 'admin' && row.project_code ? `add-project?${encodePublicQueryValue(row.project_code)}` : null, row.project_code ? `project-detail?${encodePublicQueryValue(row.project_code)}` : null, 'View', row.active, row);
     }
     if (resource === 'customers') {
       if (h.includes('company')) return actionLink(publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), row.customer_name, 'ticket-id');
@@ -1890,31 +2044,20 @@
       if (h === 'contracts') return esc(row.contracts_count ?? 0);
       if (h.includes('tickets')) return esc(row.tickets_count ?? 0);
       if (h.includes('status')) return badge(row.active === false ? 'Deactivated' : 'Active');
-      if (h.includes('action')) return currentUser.role === 'admin' ? `${rowActions('customers', row.customer_id, `add-customer.html?id=${row.customer_id}&edit_customer=1`, publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), 'View', row.active)} <button type="button" class="btn btn-sm" data-toggle-customer-active="${esc(row.customer_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button>` : rowActions('customers', row.customer_id, null, publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), 'View');
-    }
-    if (resource === 'contacts') {
-      if (h.includes('customer')) return esc(row.customer_name);
-      if (h.includes('contact no')) return esc(row.contact_code || ('CON-' + row.contact_id));
-      if (h.includes('contact name')) return esc(row.fullname);
-      if (h.includes('department')) return esc(row.department || '—');
-      if (h.includes('job title')) return esc(row.job_title || '—');
-      if (h === 'email') return esc(row.email || '—');
-      if (h === 'phone') return esc(row.phone || '—');
-      if (h === 'type') return badge(row.type || 'General');
-      if (h.includes('action')) return rowActions('contacts', row.contact_id, `add-contact.html?id=${row.contact_id}`, null, 'View', row.active);
+      if (h.includes('action')) return currentUser.role === 'admin' ? `${actionLink(publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), 'View', 'btn btn-sm btn-view')} ${actionLink(`add-customer.html?id=${row.customer_id}&edit_customer=1`, 'Edit')} ${customerToggleAction(row.customer_id, row.active)}` : rowActions('customers', row.customer_id, null, publicRecordHref('customer-detail.html', row.customer_name, row.customer_id), 'View', row.active, row);
     }
     if (resource === 'contracts') {
       if (h.includes('customer')) return esc(row.customer_name);
       if (h.includes('project')) return esc(row.project_name);
       if (h.includes('contract no')) return esc(row.contract_code || ('CON-' + row.contract_id));
       if (h.includes('contract name')) return esc(row.contract_name);
-      if (h.includes('support plan')) return esc(row.plan_name || '—');
+      if (h.includes('support plan')) return esc(row.plan_display || row.plan_name || '—');
       if (h.includes('start date')) return fmtDate(row.start_date);
       if (h.includes('end date')) return fmtDate(row.end_date);
-      if (h.includes('action')) return rowActions('contracts', row.contract_id, `add-contract.html?id=${row.contract_id}`, null, 'View', row.active);
+      if (h.includes('action')) return rowActions('contracts', row.contract_id, currentUser?.role === 'admin' && row.contract_code ? `add-contract?${encodePublicQueryValue(row.contract_code)}` : null, recordDetailHref('contracts', row.contract_id, row), 'View', row.active, row);
     }
     if (resource === 'plans') {
-      if (h.includes('action')) return rowActions('plans', row.plan_id, `add-support-plan.html?id=${row.plan_id}`, null, 'View', row.active);
+      if (h.includes('action')) return rowActions('plans', row.plan_id, currentUser?.role === 'admin' && row.plan_code ? `add-support-plan?${encodePublicQueryValue(row.plan_code)}` : null, recordDetailHref('plans', row.plan_id, row), 'View', row.active, row);
       const mappings = [['plan code', row.plan_code || ('PLAN-' + row.plan_id)], ['plan type', row.plan_type || 'Standard'], ['plan name', row.plan_name], ['response sla', row.response_sla], ['rsponse sla', row.response_sla], ['resolution sla', row.resolution_sla], ['reslution sla', row.resolution_sla], ['response warning', row.response_warning], ['reslution warning', row.resolution_warning], ['response critical', row.response_critical], ['reslution critical', row.resolution_critical], ['calendar mode', row.sla_mode], ['calender mode', row.sla_mode], ['time zone', row.time_zone], ['business start', row.business_start_hour], ['business end', row.business_end_hour], ['working days', row.working_days], ['escalation level', row.escalation_level], ['remote support', row.remote_support], ['on-site support', row.onsite_support]];
       const found = mappings.find(([key]) => h.includes(key)); if (found) return esc(found[1] ?? '—');
     }
@@ -1928,14 +2071,14 @@
       if (h.includes('mapped team')) return esc(row.mapped_team || '—');
       if (h.includes('auto assign')) return badge(row.auto_assign ? 'Enabled' : 'Disabled');
       if (h.includes('assignment method') || h.includes('assigenment method') || h.includes('assignement method')) return esc(row.assignment_method || '—');
-      if (h.includes('action')) return rowActions('services', row.code_id, `add-request-type.html?id=${encodeURIComponent(row.code_id)}`, null, 'View', row.active);
+      if (h.includes('action')) return rowActions('services', row.code_id, currentUser?.role === 'admin' ? `add-request-type.html?id=${encodeURIComponent(row.code_id)}` : null, null, 'View', row.active, row);
     }
     if (resource === 'teams') {
       if (h.includes('team code')) return esc(row.team_code || ('TEAM-' + row.team_id));
       if (h.includes('team name')) return esc(row.team_name);
       if (h.includes('team members')) return esc(row.member || '—');
       if (h.includes('service catalog')) return esc(row.service_names || row.service_name || '—');
-      if (h.includes('action')) return rowActions('teams', row.team_id, `add-team.html?id=${row.team_id}`, null, 'View', row.active);
+      if (h.includes('action')) return rowActions('teams', row.team_id, currentUser?.role === 'admin' && row.team_name ? `add-team?${encodePublicQueryValue(row.team_name)}` : null, recordDetailHref('teams', row.team_id, row), 'View', row.active, row);
     }
     if (resource === 'assets') {
       if (h === 'customers' || h === 'customer') return esc(row.customer_name || '—');
@@ -1950,7 +2093,7 @@
       if (h.includes('serial')) return esc(row.serial_no || '—');
       if (h.includes('ip address')) return esc(row.ip_address || '—');
       if (h.includes('assigned to')) return esc(row.assigned_to || currentUser.fullname);
-      if (h.includes('action')) return rowActions('assets', row.asset_id, `add-asset.html?id=${row.asset_id}`, publicRecordHref('asset-detail.html', row.asset_tag, row.asset_id), 'View', row.active);
+      if (h.includes('action')) return rowActions('assets', row.asset_id, currentUser?.role === 'admin' ? `add-asset.html?id=${row.asset_id}` : null, publicRecordHref('asset-detail.html', row.asset_tag, row.asset_id), 'View', row.active, row);
     }
     if (resource === 'users') {
       if (h.includes('fullname') || h === 'full name') return esc(row.fullname);
@@ -1959,17 +2102,16 @@
       if (h === 'role') return badge(({ admin: 'Admin', agent: 'Agent', customer: 'Customer' })[String(row.role || '').toLowerCase()] || row.role);
       if (h.includes('status') || h.includes('account')) return badge(row.role === 'customer' && row.customer_active === false ? 'Deactivated' : (row.active === false ? 'Deactivated' : 'Active'));
       if (h.includes('two-factor') || h.includes('2fa')) return badge(row.two_factor_enabled && row.two_factor_verified ? 'Enabled' : 'Enrollment required');
-      if (h.includes('authorized device')) return badge(row.device_registered ? 'Registered' : 'Not registered');
       if (h.includes('request type')) return esc(row.request_type_name || '—');
       if (h.includes('support team')) return esc(row.team_name || '—');
       if (h.includes('action')) {
-        const securityActions = currentUser?.role === 'admin' ? ` <button type="button" class="btn btn-sm" data-reset-device="${esc(row.user_id)}">Reset device</button> <button type="button" class="btn btn-sm" data-reset-2fa="${esc(row.user_id)}">Reset 2FA</button>` : '';
+        const securityActions = currentUser?.role === 'admin' ? ` <button type="button" class="btn btn-sm" data-reset-2fa="${esc(row.user_id)}">Reset 2FA</button>` : '';
         const accountActions = row.role === 'admin'
-          ? (Number(row.user_id) === Number(currentUser?.user_id) ? '<button type="button" class="btn btn-sm" disabled title="You cannot deactivate your own Admin account">Current account</button>' : `<button type="button" class="btn btn-sm" data-toggle-admin-active="${esc(row.user_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button>`)
+          ? (Number(row.user_id) === Number(currentUser?.user_id) ? '<button type="button" class="btn btn-sm" disabled title="You cannot deactivate your own Admin account">Current account</button>' : userToggleAction('admin', row.user_id, row.active))
           : row.role === 'customer'
-            ? `${row.customer_id ? `<button type="button" class="btn btn-sm" data-toggle-customer-active="${esc(row.customer_id)}">${row.customer_active === false ? 'Activate' : 'Deactivate'}</button>` : ''} <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>`
-            : `<button type="button" class="btn btn-sm" data-toggle-agent-active="${esc(row.user_id)}">${row.active === false ? 'Activate' : 'Deactivate'}</button> <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>`;
-        return `${rowActions('users', row.user_id, `add-user.html?id=${row.user_id}`, null)} ${accountActions}${securityActions}`;
+            ? `${row.customer_id ? customerToggleAction(row.customer_id, row.customer_active) : ''} <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>`
+            : `${userToggleAction('agent', row.user_id, row.active)} <button type="button" class="btn btn-sm" data-reset-customer-password="${esc(row.user_id)}">Reset password</button>`;
+        return `${rowActions('users', row.user_id, `add-user.html?id=${row.user_id}`, null, 'View', row.active, row)} ${accountActions}${securityActions}`;
       }
     }
     if (resource === 'audit-logs') {
@@ -1984,19 +2126,85 @@
     }
     return '—';
   }
+  const ACTIVE_STATUS_RESOURCES = new Set(['customers', 'projects', 'contacts', 'contracts', 'plans', 'services', 'teams', 'users', 'assets']);
+  function ensureActiveStatusColumn(resource, table) {
+    if (!table || currentUser?.role === 'customer' || !ACTIVE_STATUS_RESOURCES.has(resource)) return;
+    const head = table.querySelector('thead tr');
+    if (!head) return;
+    const cells = [...head.querySelectorAll('th')];
+    // These two existing labels refer to business lifecycle status, not the
+    // record's Active/Deactivated flag, so preserve them under explicit names.
+    if (resource === 'assets') {
+      cells.forEach(cell => { if (cell.textContent.trim().toLowerCase() === 'status') cell.textContent = 'ASSET STATUS'; });
+    }
+    if (resource === 'users') {
+      cells.forEach(cell => { if (cell.textContent.trim().toLowerCase() === 'account status') cell.textContent = 'STATUS'; });
+    }
+    if (resource === 'tickets') {
+      cells.forEach(cell => { if (cell.textContent.trim().toLowerCase() === 'status') cell.textContent = 'TICKET STATUS'; });
+    }
+    if (resource === 'customers' && cells.some(cell => cell.textContent.trim().toLowerCase() === 'status')) return;
+    if (resource === 'users' && cells.some(cell => cell.textContent.trim().toLowerCase() === 'status')) return;
+    if (cells.some(cell => cell.textContent.trim().toLowerCase() === 'status')) return;
+    const th = document.createElement('th');
+    th.textContent = 'STATUS';
+    const actions = cells.find(cell => /\bactions?\b/i.test(cell.textContent));
+    if (actions) head.insertBefore(th, actions); else head.appendChild(th);
+  }
+
+  function syncUserSupportTeamColumn(table, activeRole) {
+    const head = table?.querySelector('thead tr');
+    if (!head) return;
+    let teamHeader = [...head.querySelectorAll('th')].find(th =>
+      th.textContent.replace(/\s+/g, ' ').trim().toLowerCase() === 'support team'
+    );
+    if (activeRole === 'agent') {
+      if (!teamHeader) {
+        teamHeader = document.createElement('th');
+        teamHeader.textContent = 'SUPPORT TEAM';
+        const statusHeader = [...head.querySelectorAll('th')].find(th =>
+          /^(account )?status$/i.test(th.textContent.trim())
+        );
+        const actionsHeader = [...head.querySelectorAll('th')].find(th =>
+          /^actions?$/i.test(th.textContent.trim())
+        );
+        if (statusHeader?.nextSibling) head.insertBefore(teamHeader, statusHeader.nextSibling);
+        else if (actionsHeader) head.insertBefore(teamHeader, actionsHeader);
+        else head.appendChild(teamHeader);
+      }
+    } else if (teamHeader) {
+      teamHeader.remove();
+    }
+  }
+
   function renderTable(resource, rows, table, page = file) {
+    // Contacts uses renderContactsModule exclusively. Do not let generic
+    // register rendering resurrect the legacy one-row-per-contact layout.
+    if (resource === 'contacts') return;
     if (!table) return;
+    if (resource === 'users') syncUserSupportTeamColumn(table, table.dataset.userRoleTab || 'admin');
+    if (resource === 'projects' && currentUser?.role === 'customer') {
+      const statusIndexes = [...table.querySelectorAll('thead th')]
+        .map((th, index) => ({ th, index, label: th.textContent.replace(/\s+/g, ' ').trim() }))
+        .filter(item => /^(project\s+)?status$/i.test(item.label))
+        .map(item => item.index);
+      statusIndexes.reverse().forEach(index => {
+        table.querySelectorAll('tr').forEach(row => row.children[index]?.remove());
+      });
+    }
+    ensureActiveStatusColumn(resource, table);
     const tbody = table.querySelector('tbody'); if (!tbody) return;
+    if (resource === 'tickets') {
+      const statusIndexes = [...table.querySelectorAll('thead th')]
+        .map((th, index) => ({ th, index, label: th.textContent.replace(/\s+/g, ' ').trim() }))
+        .filter(item => /^(ticket )?status$/i.test(item.label))
+        .map(item => item.index);
+      statusIndexes.slice().reverse().forEach(index => {
+        table.querySelectorAll('tr').forEach(row => row.children[index]?.remove());
+      });
+    }
     const headerCells = [...table.querySelectorAll('thead th')];
     let headers = headerCells.map(th => th.textContent.replace(/\s+/g, ' ').trim());
-    if (currentUser?.role === 'agent' && !['tickets', 'customers', 'assets'].includes(resource)) {
-      const actionIndex = headers.findIndex(h => /^actions?$/i.test(h));
-      if (actionIndex >= 0) {
-        headerCells[actionIndex].remove();
-        table.querySelectorAll('tbody tr').forEach(tr => tr.children[actionIndex]?.remove());
-        headers.splice(actionIndex, 1);
-      }
-    }
     if (!headers.length) return;
     tbody.replaceChildren();
     if (!rows.length) { const tr = document.createElement('tr'); const td = document.createElement('td'); td.colSpan = headers.length; td.className = 'empty-data'; td.textContent = 'No records found in the database yet.'; td.style.padding = '22px'; td.style.textAlign = 'center'; td.style.color = '#7b8497'; tr.appendChild(td); tbody.appendChild(tr); return; }
@@ -2007,11 +2215,7 @@
       headers.forEach(header => {
         const td = document.createElement('td');
         const normalized = header.toLowerCase().replace(/\s+/g, ' ').trim();
-        if (resource === 'plans' && normalized.includes('action') && currentUser?.role === 'admin') {
-          const edit = document.createElement('a'); edit.className = 'btn btn-sm'; edit.href = `add-support-plan.html?id=${encodeURIComponent(row.plan_id)}`; edit.textContent = 'Edit';
-          const toggle = document.createElement('button'); toggle.type = 'button'; toggle.className = 'btn btn-sm'; toggle.dataset.toggleResourceActive = 'plans'; toggle.dataset.toggleId = String(row.plan_id); toggle.style.color = row.active === false ? '#176b50' : '#b12c44'; toggle.style.marginLeft = '6px'; toggle.textContent = row.active === false ? 'Activate' : 'Deactivate';
-          td.append(edit, toggle);
-        } else td.innerHTML = cellFor(resource, row, header, page);
+        td.innerHTML = cellFor(resource, row, header, page);
         tr.appendChild(td);
       });
       tbody.appendChild(tr);
@@ -2031,10 +2235,174 @@
     } else rows.forEach(appendRow);
     const foot = table.closest('.card')?.querySelector('.table-foot');
     if (foot) { const span = foot.querySelector('span'); if (span) span.textContent = `Showing ${rows.length} record${rows.length === 1 ? '' : 's'}`; const pagination = foot.querySelector('.pagination'); if (pagination) pagination.innerHTML = ''; }
+    hideCustomerRecordStatusPills();
   }
   function chooseTable(resource) {
     const tables = [...document.querySelectorAll('table')];
-    return tables.find(t => { const text = t.querySelector('thead')?.textContent.toLowerCase() || ''; return resource === 'tickets' ? text.includes('ticket') : resource === 'assets' ? text.includes('asset') : resource === 'services' ? text.includes('code') || text.includes('service') : resource === 'audit-logs' ? (text.includes('timestamp') || (text.includes('date') && text.includes('user'))) : resource === 'users' ? text.includes('fullname') : resource === 'projects' ? text.includes('project code') : resource === 'customers' ? text.includes('company') : resource === 'contacts' ? text.includes('contact no') : resource === 'contracts' ? text.includes('contract no') : resource === 'plans' ? text.includes('plan code') : resource === 'teams' ? text.includes('team code') : false; }) || tables[0];
+    return tables.find(t => { const text = t.querySelector('thead')?.textContent.toLowerCase() || ''; return resource === 'tickets' ? text.includes('ticket') : resource === 'assets' ? text.includes('asset') : resource === 'services' ? text.includes('code') || text.includes('service') : resource === 'audit-logs' ? (text.includes('timestamp') || (text.includes('date') && text.includes('user'))) : resource === 'users' ? text.includes('fullname') : resource === 'projects' ? text.includes('project code') : resource === 'customers' ? text.includes('company') : resource === 'contacts' ? text.includes('customer / company') || text.includes('contact no') : resource === 'contracts' ? text.includes('contract no') : resource === 'plans' ? text.includes('plan code') : resource === 'teams' ? text.includes('team code') : false; }) || tables[0];
+  }
+  function uniqueContactDirectoryCompanies(companies) {
+    // The directory is a list of Customer records, not a list of Contacts.
+    // customer_id is the identity: two different Customer IDs stay distinct
+    // even when their display names happen to be the same.
+    const byId = new Map();
+    (Array.isArray(companies) ? companies : []).forEach(company => {
+      if (!company || company.customer_id === null || company.customer_id === undefined) return;
+      const id = String(company.customer_id);
+      if (!byId.has(id)) byId.set(id, company);
+    });
+    return [...byId.values()].sort((a, b) =>
+      String(a.customer_name || '').localeCompare(String(b.customer_name || '')) ||
+      Number(a.customer_id) - Number(b.customer_id)
+    );
+  }
+
+  function countContactsByCustomer(rows) {
+    // Count the actual contact rows returned by the Contacts API. Do not use
+    // contacts_count from a cached/older Customer response, which could show
+    // zero or a dash even when Contact records exist.
+    const idsByCustomer = new Map();
+    (Array.isArray(rows) ? rows : []).forEach(contact => {
+      const customerId = String(contact?.customer_id ?? contact?.company_id ?? '').trim();
+      if (!customerId) return;
+      if (!idsByCustomer.has(customerId)) idsByCustomer.set(customerId, new Set());
+      const contactId = contact?.contact_id;
+      const uniqueKey = contactId !== null && contactId !== undefined
+        ? `contact:${contactId}`
+        : `row:${JSON.stringify([contact?.fullname, contact?.email, contact?.phone, contact?.type])}`;
+      idsByCustomer.get(customerId).add(uniqueKey);
+    });
+    return new Map([...idsByCustomer.entries()].map(([customerId, ids]) => [customerId, ids.size]));
+  }
+
+  function renderContactsModule(rows, companies, table, selectedCustomerId = '', searchTerm = '') {
+    const tbody = table?.querySelector('tbody');
+    const head = table?.querySelector('thead');
+    if (!tbody || !head) return { companies: 0, contacts: 0 };
+
+    const allContacts = Array.isArray(rows) ? rows : [];
+    const query = String(searchTerm || '').trim().toLocaleLowerCase();
+    const matchesSearch = value => String(value || '').toLocaleLowerCase().includes(query);
+    const cardHead = table.closest('.card')?.querySelector('.card-head');
+    const title = cardHead?.querySelector('h2');
+    const subtitle = cardHead?.querySelector('p');
+    const addLink = cardHead?.querySelector('a[href*="add-contact"]');
+    const directoryCompanies = uniqueContactDirectoryCompanies(companies);
+    const contactCounts = countContactsByCustomer(rows);
+    tbody.replaceChildren();
+
+    // LEVEL 1: Customer Directory. One row per Customer ID. The only row
+    // actions are View and (Admin only) Activate/Deactivate. There is no Edit.
+    if (!selectedCustomerId) {
+      head.innerHTML = '<tr><th>CUSTOMER / COMPANY</th><th>TOTAL CONTACTS</th><th>STATUS</th><th>ACTIONS</th></tr>';
+      const pageTitle = document.querySelector('main h1');
+      if (pageTitle) pageTitle.textContent = 'Customer Directory';
+      if (title) title.textContent = 'Customer Directory';
+      if (subtitle) subtitle.textContent = 'Select a company to view and manage its contacts.';
+      cardHead?.querySelector('.gp-contact-back')?.remove();
+      if (addLink) {
+        addLink.href = 'add-contact';
+        delete addLink.dataset.contactAddCompany;
+        addLink.textContent = '+ Add Contact';
+        addLink.style.display = currentUser?.role === 'admin' ? '' : 'none';
+      }
+
+      const visibleCompanies = !query ? directoryCompanies : directoryCompanies.filter(company => {
+        const companyId = String(company.customer_id);
+        if (matchesSearch(company.customer_name)) return true;
+        return allContacts.some(contact =>
+          String(contact?.customer_id ?? contact?.company_id ?? '') === companyId &&
+          [contact.fullname, contact.contact_name, contact.name, contact.email, contact.phone, contact.type, contact.job_title].some(matchesSearch)
+        );
+      });
+      visibleCompanies.forEach(company => {
+        const customerId = String(company.customer_id);
+        // Count every actual Contact row for this exact Customer ID. Search
+        // filters visible companies only; it never changes the total count.
+        const contactCount = contactCounts.get(customerId) || 0;
+        const companyHref = contactCompanyUrl(company.customer_name || '');
+        const viewAction = `<a class="btn btn-sm btn-view" href="${esc(companyHref)}" data-contact-company-view="${esc(customerId)}">View</a>`;
+        const actions = [
+          viewAction,
+          currentUser?.role === 'admin' ? customerToggleAction(customerId, company.active !== false) : ''
+        ].filter(Boolean).join(' ');
+        const tr = document.createElement('tr');
+        tr.dataset.gpRowId = customerId;
+        tr.innerHTML = `<td><a class="ticket-id" href="${esc(companyHref)}" data-contact-company-view="${esc(customerId)}">${esc(company.customer_name || 'Unnamed Company')}</a></td><td><strong>${contactCount}</strong></td><td>${badge(company.active === false ? 'Deactivated' : 'Active')}</td><td>${actions}</td>`;
+        tbody.appendChild(tr);
+      });
+      if (!visibleCompanies.length) {
+        const message = query ? 'No Customer companies match your search.' : 'No Customer companies found. Create a Customer company first, then add its contacts.';
+        tbody.innerHTML = `<tr><td class="empty-data" colspan="4">${esc(message)}</td></tr>`;
+      }
+      return { companies: visibleCompanies.length, totalCompanies: directoryCompanies.length, contacts: allContacts.length };
+    }
+
+    // LEVEL 2: Company-specific Contacts. The URL carries one Customer ID,
+    // and this page displays only contacts whose customer_id equals that ID.
+    const customerId = String(selectedCustomerId);
+    const company = directoryCompanies.find(item => String(item.customer_id) === customerId);
+    const companyName = company?.customer_name || 'Customer';
+    const allSelectedContacts = allContacts
+      .filter(contact => String(contact?.customer_id ?? contact?.company_id ?? '') === customerId)
+      .sort((a, b) =>
+        String(a.type || '').localeCompare(String(b.type || '')) ||
+        String(a.fullname || a.contact_name || '').localeCompare(String(b.fullname || b.contact_name || ''))
+      );
+    const selectedContacts = query
+      ? allSelectedContacts.filter(contact => [contact.fullname, contact.contact_name, contact.name, contact.job_title, contact.position, contact.department, contact.type, contact.phone, contact.email].some(matchesSearch))
+      : allSelectedContacts;
+
+    const companyTitle = `${companyName} — Contacts`;
+    head.innerHTML = '<tr><th>NAME</th><th>POSITION / CONTACT TYPE</th><th>PHONE</th><th>EMAIL</th><th>STATUS</th><th>ACTIONS</th></tr>';
+    const pageTitle = document.querySelector('main h1');
+    if (pageTitle) pageTitle.textContent = companyTitle;
+    if (title) title.textContent = companyTitle;
+    if (subtitle) subtitle.textContent = `${allSelectedContacts.length} contact${allSelectedContacts.length === 1 ? '' : 's'} linked to ${companyName}.`;
+
+    const cardActions = cardHead?.querySelector('.inline');
+    if (cardActions && !cardActions.querySelector('.gp-contact-back')) {
+      const back = document.createElement('a');
+      back.className = 'btn btn-sm gp-contact-back';
+      back.href = 'contacts';
+      back.dataset.contactDirectoryBack = '1';
+      back.textContent = '← Back to Customer Directory';
+      cardActions.prepend(back);
+    }
+    if (addLink) {
+      addLink.href = `add-contact?${encodeContactNamePart(companyName)}`;
+      addLink.dataset.contactAddCompany = customerId;
+      addLink.textContent = '+ Add Contact';
+      addLink.style.display = currentUser?.role === 'admin' ? '' : 'none';
+    }
+
+    selectedContacts.forEach(contact => {
+      const tr = document.createElement('tr');
+      tr.dataset.gpRowId = String(contact.contact_id);
+      const position = [contact.job_title || contact.position, contact.department]
+        .filter(Boolean).join(' · ');
+      const type = contact.type || contact.contact_type || 'General';
+      const contactDisplayName = contact.fullname || contact.contact_name || contact.name || '';
+      const viewHref = contactRecordUrl(companyName, contactDisplayName);
+      const viewRouteQuery = contactPairQuery(companyName, contactDisplayName);
+      const editHref = contactEditUrl(companyName, contactDisplayName);
+      const view = `<a class="btn btn-sm btn-view" href="${esc(viewHref)}" data-contact-record-view="${esc(contact.contact_id)}" data-contact-company-id="${esc(customerId)}" data-contact-company-name="${esc(companyName)}" data-contact-name="${esc(contactDisplayName)}" data-contact-route-query="${esc(viewRouteQuery)}">View</a>`;
+      const canManage = ['admin', 'agent'].includes(currentUser?.role);
+      const edit = canManage
+        ? `<a class="btn btn-sm" href="${esc(editHref)}" data-contact-edit="${esc(contact.contact_id)}" data-contact-company-id="${esc(customerId)}">Edit</a>`
+        : '';
+      const toggle = canManage
+        ? activeToggleAction('contacts', contact.contact_id, contact.active !== false)
+        : '';
+      const actions = [view, edit, toggle].filter(Boolean).join(' ');
+      tr.innerHTML = `<td>${esc(contact.fullname || contact.contact_name || contact.name || '—')}</td><td>${position ? `${esc(position)} · ` : ''}<span class="badge">${esc(type)}</span></td><td>${esc(contact.phone || '—')}</td><td>${esc(contact.email || '—')}</td><td>${badge(contact.active === false ? 'Deactivated' : 'Active')}</td><td>${actions}</td>`;
+      tbody.appendChild(tr);
+    });
+
+    if (!selectedContacts.length) {
+      tbody.innerHTML = `<tr><td colspan="6" class="empty-data">No contacts are assigned to ${esc(companyName)} yet.</td></tr>`;
+    }
+    return { companies: 1, contacts: selectedContacts.length };
   }
   async function loadList(resource = pageResource[file]) {
     if (!resource) return;
@@ -2048,16 +2416,68 @@
     const pagination = tableCard?.querySelector('.table-foot .pagination');
     if (pagination) pagination.remove(); // The old static page numbers were prototype-only.
     try {
-      const rows = await api(`/api/${resource}`); loadedRows[resource] = rows;
-      if (table) renderTable(resource, rows, table, file);
-      if (footerLabel) footerLabel.textContent = `Showing ${rows.length} ${rows.length === 1 ? 'record' : 'records'}`;
+      let rows;
+      if (resource === 'contacts' && file === 'contacts.html' && table) {
+        const companies = await api('/api/customers');
+        let selectedCustomerId = '';
+        if (contactCompanyNameFromRoute) {
+          const normalizedRouteName = contactCompanyNameFromRoute.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+          const nameMatches = companies.filter(company =>
+            String(company.customer_name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase() === normalizedRouteName
+          );
+          if (nameMatches.length > 1) {
+            throw new Error(`More than one Customer company is named "${contactCompanyNameFromRoute}". Rename duplicate Customer companies before using name-based URLs.`);
+          }
+          if (!nameMatches.length) throw new Error(`Customer company "${contactCompanyNameFromRoute}" was not found.`);
+          selectedCustomerId = String(nameMatches[0].customer_id);
+          writeContactCompanyId(selectedCustomerId);
+        } else {
+          // Backward compatibility for older numeric links. Newly generated links
+          // always use the Customer name directly in the browser URL.
+          selectedCustomerId = String(
+            readContactCompanyId() || params.get('customer_id') || params.get('customer') ||
+            (params.get('customer_ids') || '').split(/[,;]/).map(value => value.trim()).find(Boolean) || ''
+          );
+          if (selectedCustomerId) writeContactCompanyId(selectedCustomerId);
+        }
+        const resourceUrl = contactCompanyNameFromRoute
+          ? `/api/contacts?customer_name=${encodeURIComponent(contactCompanyNameFromRoute)}`
+          : selectedCustomerId
+            ? `/api/contacts?customer_id=${encodeURIComponent(selectedCustomerId)}`
+            : '/api/contacts';
+        rows = await api(resourceUrl);
+        loadedRows[resource] = rows;
+        contactModuleState.companies = Array.isArray(companies) ? companies : [];
+        contactModuleState.contacts = Array.isArray(rows) ? rows : [];
+        contactModuleState.selectedCustomerId = selectedCustomerId;
+        const searchInput = document.querySelector('main .filters input');
+        if (searchInput && searchInput.value !== contactModuleState.searchTerm) {
+          contactModuleState.searchTerm = searchInput.value;
+        }
+        const result = renderContactsModule(
+          rows, companies, table, selectedCustomerId, contactModuleState.searchTerm
+        );
+        if (footerLabel) footerLabel.textContent = selectedCustomerId
+          ? `Showing ${result.contacts} contact${result.contacts === 1 ? '' : 's'}`
+          : `Showing ${result.companies} Customer compan${result.companies === 1 ? 'y' : 'ies'}`;
+      } else {
+        rows = await api(`/api/${resource}`);
+        loadedRows[resource] = rows;
+        if (table) renderTable(resource, rows, table, file);
+      }
+      if (footerLabel && resource !== 'contacts') footerLabel.textContent = `Showing ${rows.length} ${rows.length === 1 ? 'record' : 'records'}`;
       if (resource === 'services' && file === 'user-service-catalog.html') renderCustomerServiceCards(rows);
       if (resource === 'assets' && file === 'user-assets.html') renderUserAssets(rows);
       return rows;
     } catch (e) {
       loadedRows[resource] = [];
-      if (table) renderTable(resource, [], table, file);
-      if (footerLabel) footerLabel.textContent = 'Showing 0 records';
+      if (resource === 'contacts' && table) {
+        contactModuleState.contacts = [];
+        contactModuleState.companies = [];
+        const tbody = table.querySelector('tbody');
+        if (tbody) tbody.innerHTML = '<tr><td class="empty-data" colspan="6">Contacts could not be loaded. Please refresh and try again.</td></tr>';
+      } else if (table) renderTable(resource, [], table, file);
+      if (footerLabel) footerLabel.textContent = resource === 'contacts' ? 'Showing 0 contacts' : 'Showing 0 records';
       if (e.status === 403) toast(e.message, 'error'); else if (e.status !== 404) toast(e.message, 'error');
     }
   }
@@ -2100,12 +2520,33 @@
     makeButton('Next', customerServicePage + 1, false, customerServicePage >= totalPages);
   }
   function renderUserAssets(rows) {
-    const table = chooseTable('assets'); if (!table) return;
-    const tbody = table.querySelector('tbody'); if (!tbody) return;
+    const table = chooseTable('assets');
+    if (!table) return;
+    const head = table.querySelector('thead');
+    const tbody = table.querySelector('tbody');
+    if (!tbody) return;
+    if (head) {
+      head.innerHTML = '<tr><th>ASSET TAG</th><th>ASSET NAME</th><th>TYPE</th><th>ASSIGNED TO</th><th>ASSET STATUS</th><th>ACTIONS</th></tr>';
+    }
     tbody.replaceChildren();
-    rows.forEach(r => { const tr = document.createElement('tr'); tr.innerHTML = `<td><span class="ticket-id">${esc(r.asset_tag)}</span></td><td>${esc(r.asset_name)}</td><td>${esc(r.type || '—')}</td><td>${esc(currentUser.fullname)}</td><td>${badge(r.status)}</td>`; tbody.appendChild(tr); });
-    if (!rows.length) tbody.innerHTML = '<tr><td colspan="5" style="padding:22px;text-align:center;color:#7b8497">No assets are linked to your account.</td></tr>';
+    (Array.isArray(rows) ? rows : []).forEach(asset => {
+      const tr = document.createElement('tr');
+      const viewHref = publicRecordHref('asset-detail.html', asset.asset_tag, asset.asset_id);
+      tr.innerHTML = `
+        <td><span class="ticket-id">${esc(asset.asset_tag || '—')}</span></td>
+        <td>${esc(asset.asset_name || '—')}</td>
+        <td>${esc(asset.type || '—')}</td>
+        <td>${esc(currentUser?.fullname || '—')}</td>
+        <td>${badge(asset.status || 'In service')}</td>
+        <td>${actionLink(viewHref, 'View', 'btn btn-sm btn-view')}</td>`;
+      tbody.appendChild(tr);
+    });
+    if (!rows?.length) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-data" style="padding:22px;text-align:center;color:#7b8497">No active assets are linked to your company.</td></tr>';
+    }
+    hideCustomerRecordStatusPills();
   }
+
   function updateDashboard(stats) {
     if (!stats) return;
     document.querySelectorAll('.stat').forEach(card => {
@@ -2386,7 +2827,61 @@
       return true;
     });
   }
+  function applyContactsSearch() {
+    const table = chooseTable('contacts');
+    if (!table) return;
+    const result = renderContactsModule(
+      contactModuleState.contacts,
+      contactModuleState.companies,
+      table,
+      contactModuleState.selectedCustomerId,
+      contactModuleState.searchTerm
+    );
+    const footer = table.closest('.card')?.querySelector('.table-foot span');
+    if (footer) footer.textContent = contactModuleState.selectedCustomerId
+      ? `Showing ${result.contacts} matching contact${result.contacts === 1 ? '' : 's'}`
+      : `Showing ${result.companies} matching compan${result.companies === 1 ? 'y' : 'ies'}`;
+  }
+
+  function installContactsSearch() {
+    if (file !== 'contacts.html') return;
+    const panel = document.querySelector('main .filters');
+    if (!panel || panel.dataset.gpContactsSearchInstalled === '1') return;
+    panel.dataset.gpContactsSearchInstalled = '1';
+    const input = panel.querySelector('input');
+    const searchButton = panel.querySelector('button');
+    const resetLink = panel.querySelector('a');
+    const apply = () => {
+      contactModuleState.searchTerm = String(input?.value || '').trim();
+      applyContactsSearch();
+    };
+    searchButton?.addEventListener('click', event => {
+      event.preventDefault();
+      apply();
+    });
+    input?.addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        apply();
+      }
+    });
+    input?.addEventListener('input', () => {
+      clearTimeout(input._gpContactsSearchTimer);
+      input._gpContactsSearchTimer = window.setTimeout(apply, 180);
+    });
+    resetLink?.addEventListener('click', event => {
+      event.preventDefault();
+      if (input) input.value = '';
+      contactModuleState.searchTerm = '';
+      applyContactsSearch();
+    });
+  }
+
   function installRegisterFilters(resource) {
+    // The Contacts directory and company detail page share one dedicated
+    // renderer and a scoped search box. Never generate generic filters or call
+    // renderTable() for Contacts, because that restores the retired old UI.
+    if (resource === 'contacts') return;
     const rows = loadedRows[resource] || [];
     if (!rows.length && !chooseTable(resource)) return;
     const table = chooseTable(resource); if (!table) return;
@@ -2428,7 +2923,7 @@
       [['admin', 'Administrators'], ['agent', 'Agents'], ['customer', 'Customers']].forEach(([role, label]) => {
         const button = document.createElement('button'); button.type = 'button'; button.className = 'gp-user-role-tab'; button.dataset.userRole = role;
         button.textContent = `${label} (${roleCounts[role]})`; if (role === selectedUserRole) button.classList.add('active');
-        button.addEventListener('click', () => { userRolePages[selectedUserRole] = currentPage; selectedUserRole = role; currentPage = userRolePages[role] || 1; tabs.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.userRole === role)); run(false); });
+        button.addEventListener('click', () => { userRolePages[selectedUserRole] = currentPage; selectedUserRole = role; table.dataset.userRoleTab = role; currentPage = userRolePages[role] || 1; tabs.querySelectorAll('button').forEach(b => b.classList.toggle('active', b.dataset.userRole === role)); run(false); });
         tabs.appendChild(button);
       });
       tableSection.parentNode.insertBefore(tabs, tableSection);
@@ -2497,6 +2992,7 @@
       makeButton('Next', currentPage + 1, { disabled: currentPage >= totalPages });
     };
     const run = (resetPage = true) => {
+      if (resource === 'users') table.dataset.userRoleTab = selectedUserRole;
       const values = {}; grid.querySelectorAll('[data-filter-key]').forEach(el => values[el.dataset.filterKey] = el.value);
       let filtered = applyRegisterFilters(resource, rows, values);
       if (resource === 'users') filtered = filtered.filter(r => String(r.role || '').toLowerCase() === selectedUserRole);
@@ -2573,7 +3069,7 @@
         try {
           const result = await api(`/api/customers/${encodeURIComponent(id)}/toggle-active`, { method: 'POST' });
           toast(result.message);
-          const resource = file === 'users.html' ? 'users' : 'customers';
+          const resource = file === 'users.html' ? 'users' : (file === 'contacts.html' ? 'contacts' : 'customers');
           await refreshListKeepingViewport(resource, file === 'users.html' ? (button.closest('tr')?.dataset.gpRowId || id) : id);
         } catch (e) { toast(e.message, 'error'); button.disabled = false; }
       });
@@ -2615,16 +3111,6 @@
         finally { button.disabled = false; }
       });
       document.addEventListener('click', async ev => {
-        const button = ev.target.closest('[data-reset-device]'); if (!button) return;
-        const id = button.dataset.resetDevice;
-        const confirmed = await confirmDialog('Reset this account’s authorized browser device? The user will be signed out and must sign in with the new browser, then complete two-factor verification.', 'Reset authorized device');
-        if (!confirmed) return;
-        button.disabled = true;
-        try { const result = await api(`/api/users/${encodeURIComponent(id)}/reset-device`, { method: 'POST' }); toast(result.message); }
-        catch (e) { toast(e.message, 'error'); }
-        finally { button.disabled = false; }
-      });
-      document.addEventListener('click', async ev => {
         const button = ev.target.closest('[data-reset-2fa]'); if (!button) return;
         // data-reset-2fa contains a digit after a hyphen, so dataset.reset2fa
         // is not the correct DOMStringMap key. Read the literal attribute.
@@ -2646,7 +3132,11 @@
       });
     }
     const resource = pageResource[file];
-    if (resource && !['audit-log.html', 'dashboard.html', 'admin-dashboard.html', 'agent-dashboard.html', 'user-dashboard.html'].includes(file)) installRegisterFilters(resource);
+    if (resource === 'contacts') {
+      installContactsSearch();
+    } else if (resource && !['audit-log.html', 'dashboard.html', 'admin-dashboard.html', 'agent-dashboard.html', 'user-dashboard.html'].includes(file)) {
+      installRegisterFilters(resource);
+    }
     document.querySelectorAll('form.compact-search').forEach(form => {
       if (form.dataset.searchHandler) return; form.dataset.searchHandler = '1';
       form.addEventListener('submit', ev => {
@@ -2655,7 +3145,16 @@
         ev.preventDefault();
         const filterSearch = document.querySelector('.gp-register-filter-grid input[data-filter-key="search"]');
         if (filterSearch) { filterSearch.value = input.value; filterSearch.dispatchEvent(new Event('input', { bubbles: true })); }
-        else { const filtered = rows.filter(r => JSON.stringify(r).toLowerCase().includes(input.value.trim().toLowerCase())); const table = chooseTable(resource); if (table) renderTable(resource, filtered, table, file); }
+        else if (resource === 'contacts') {
+          const contactsInput = document.querySelector('main .filters input');
+          if (contactsInput) contactsInput.value = input.value;
+          contactModuleState.searchTerm = input.value.trim();
+          applyContactsSearch();
+        } else {
+          const filtered = rows.filter(r => JSON.stringify(r).toLowerCase().includes(input.value.trim().toLowerCase()));
+          const table = chooseTable(resource);
+          if (table) renderTable(resource, filtered, table, file);
+        }
       });
     });
     document.querySelectorAll('a[href="#"]').forEach(a => {
@@ -2673,9 +3172,32 @@
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const a = document.createElement('a'); a.href = url; a.download = `golden-pride-${resource}.csv`; a.click(); URL.revokeObjectURL(url);
   }
+  async function uploadTicketAttachments(form) {
+    const input = form.querySelector('input[type="file"][data-ticket-attachments]');
+    const files = [...(input?.files || [])];
+    if (!files.length) return '';
+    const uploaded = [];
+    for (const file of files) {
+      if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name} is larger than 10 MB.`);
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+        reader.readAsDataURL(file);
+      });
+      const encoded = dataUrl.split(',').pop() || '';
+      const result = await api('/api/ticket-attachments/upload', {
+        method: 'POST',
+        body: JSON.stringify({ filename: file.name, content_type: file.type || 'application/octet-stream', content_base64: encoded })
+      });
+      if (result?.url) uploaded.push(result.url);
+    }
+    return uploaded.join('\n');
+  }
   async function handleStandardForm(cfg) {
     const form = getMainForm(); if (!form) return;
-    const id = idParam && !cfg.alwaysUpdate ? idParam : (cfg.alwaysUpdate ? idParam : null);
+    const formRecordId = file === 'add-contact.html' ? (resolvedContactFormRecordId || idParam) : idParam;
+    const id = formRecordId && !cfg.alwaysUpdate ? formRecordId : (cfg.alwaysUpdate ? formRecordId : null);
     form.addEventListener('submit', async ev => {
       ev.preventDefault();
       // Prevent rapid clicks / Enter-key repeats while one API request is in flight.
@@ -2686,6 +3208,11 @@
       if (submitButton) { submitButton.disabled = true; submitButton.dataset.gpBusy = '1'; submitButton.textContent = 'Saving…'; }
       try {
         const payload = payloadForForm(file, form, cfg);
+        if (file === 'add-contact.html' && currentUser?.role === 'agent') {
+          // Agents can edit contact details but cannot reassign the company or change its contact code.
+          delete payload.customer_id;
+          delete payload.contact_code;
+        }
         if (file === 'add-ticket.html') {
           const assignedField = [...form.querySelectorAll('.field')].find(field => labelForField(field) === 'assigned');
           const assignedSelect = assignedField?.querySelector('select');
@@ -2693,15 +3220,26 @@
           else if (id && assignedSelect && assignedSelect.value === String(assignedSelect.dataset.initialUiValue ?? assignedSelect.value)) delete payload.assigned;
         }
         validateFormBeforeSave(file, payload);
+        if (['add-ticket.html', 'user-create-ticket.html'].includes(file)) {
+          const uploadedReferences = await uploadTicketAttachments(form);
+          const existingReferences = String(form.dataset.gpExistingAttachmentReference || '')
+            .split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+          const newReferences = String(uploadedReferences || '')
+            .split(/\r?\n/).map(value => value.trim()).filter(Boolean);
+          const allReferences = [...existingReferences, ...newReferences];
+          if (allReferences.length) payload.attachment_reference = allReferences.join('\n');
+          else delete payload.attachment_reference;
+        }
         if (file === 'add-user.html') {
           const role = String(payload.role || 'customer').toLowerCase(); payload.role = role === 'administrator' ? 'admin' : role;
           if (!payload.password && !id) throw new Error('Enter a temporary password for this account.');
           if (role === 'agent' && !(payload.team_ids || []).length && !payload.other_team_name) throw new Error('Select at least one Support Team for this Agent.');
           if (role !== 'agent') payload.team_ids = [];
+          if (role === 'customer' && !payload.customer_id) throw new Error('Select the Customer company this user belongs to.');
+          if (role !== 'customer') payload.customer_id = null;
         }
         if (file === 'add-project.html' && !payload.customer_id) throw new Error('Select a customer for this project.');
         if (file === 'add-customer.html' && !payload.customer_name) throw new Error('Enter the company name.');
-        if (file === 'add-customer.html' && !payload.email) throw new Error('Enter the General Email. It is used to link the Customer profile to User Management.');
         if (file === 'add-ticket.html') {
           if (!payload.customer_id) throw new Error('Select a customer.');
           if (!payload.subject) throw new Error('Enter a ticket subject.');
@@ -2722,6 +3260,7 @@
           }
         }
         if (file === 'add-contract.html' && !payload.customer_id) throw new Error('Select a customer for this contract.');
+        if (file === 'add-contract.html' && !payload.plan_id) throw new Error('Select a Support Plan. Every Contract must have exactly one Support Plan.');
         if ((file === 'add-service.html' || file === 'add-request-type.html') && (payload.request_order === null || payload.request_order === undefined || Number(payload.request_order) < 0 || !Number.isInteger(Number(payload.request_order)))) throw new Error('Sort Order must be zero or a positive whole number.');
         if (file === 'add-team.html' && payload.service_codes?.length) payload.code_id = payload.service_codes[0];
         const shouldUpdate = Boolean(id);
@@ -2729,11 +3268,23 @@
         if (file === 'add-customer.html' && !shouldUpdate) {
           const nextUrl = new URL('customers.html', location.href);
           nextUrl.searchParams.set('customer_created', '1');
-          nextUrl.searchParams.set('linked_user_created', result?.linked_user_created ? '1' : '0');
+          
           location.href = nextUrl.href;
         } else {
           toast(shouldUpdate ? 'Record updated successfully.' : 'Record created successfully.');
           if (file === 'add-user.html') location.href = 'users.html';
+          else if (file === 'add-contact.html') {
+            const formContext = readContactContext(contactFormStorageKey);
+            const customerId = String(result?.customer_id || payload.customer_id || formContext.customerId || readContactCompanyId() || '');
+            const companyName = String(
+              result?.customer_name ||
+              (lookupData.customers || []).find(company => String(company.customer_id) === customerId)?.customer_name ||
+              contactFormNameRoute?.customerName || contactFormCompanyNameFromRoute || ''
+            );
+            if (customerId) writeContactCompanyId(customerId);
+            try { sessionStorage.removeItem(contactFormStorageKey); sessionStorage.removeItem(contactRecordStorageKey); } catch (_) { }
+            location.href = companyName ? contactCompanyUrl(companyName) : 'contacts';
+          }
           else if (file === 'add-ticket.html' && shouldUpdate) location.href = `ticket-detail?${encodeURIComponent(result?.ticket_code || `TKT-${id}`)}`;
           else if (file === 'add-ticket.html' && Number(result?.consolidated_ticket_count || 0) > 0) location.href = `tickets.html?consolidated=${Number(result.consolidated_ticket_count)}`;
           else location.href = cfg.redirect;
@@ -2757,6 +3308,74 @@
       }
     });
   }
+  function hideCustomerRecordStatusPills() {
+    if (currentUser?.role !== 'customer') return;
+    document.querySelectorAll('.badge').forEach(pill => {
+      if (/^(active|deactivated|inactive|active customer)$/i.test(pill.textContent.trim())) pill.remove();
+    });
+  }
+
+  function removeTicketStatusPills() {
+    const ticketStatusLabels = new Set([
+      'open', 'new', 'in progress', 'in-progress', 'pending',
+      'pending customer', 'waiting for customer', 'resolved', 'closed'
+    ]);
+    document.querySelectorAll('main .inline .badge').forEach(pill => {
+      const label = pill.textContent.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (ticketStatusLabels.has(label)) pill.remove();
+    });
+  }
+
+  function formatSlaCountdown(targetValue) {
+    const target = new Date(targetValue);
+    if (!targetValue || Number.isNaN(target.getTime())) return 'Not configured';
+    const delta = target.getTime() - Date.now();
+    let seconds = Math.floor(Math.abs(delta) / 1000);
+    const days = Math.floor(seconds / 86400); seconds %= 86400;
+    const hours = Math.floor(seconds / 3600); seconds %= 3600;
+    const minutes = Math.floor(seconds / 60); seconds %= 60;
+    const parts = [];
+    if (days) parts.push(`${days}d`);
+    if (hours || days) parts.push(`${hours}h`);
+    if (minutes || hours || days) parts.push(`${minutes}m`);
+    else parts.push(`${seconds}s`);
+    const duration = parts.join(' ');
+    return delta >= 0 ? `${duration} remaining` : `${duration} overdue`;
+  }
+
+  function renderTicketSlaOverview(ticket, targetCard = null) {
+    const card = targetCard || [...document.querySelectorAll('main .card')].find(section =>
+      section.querySelector('.card-head h2')?.textContent.trim().toLowerCase() === 'sla overview'
+    );
+    const body = card?.querySelector('.card-body');
+    if (!body) return;
+    const planName = ticket.sla_plan_name || 'No SLA Plan Assigned';
+    const responseDuration = ticket.sla_response_duration || '—';
+    const resolutionDuration = ticket.sla_resolution_duration || '—';
+    const targetRow = (label, value, key) => `
+      <div class="item"><span>${label}</span><div class="gp-sla-target-value">
+        <strong data-sla-target="${key}">${value ? esc(new Date(value).toLocaleString()) : '—'}</strong>
+        <small class="sub-cell" data-sla-countdown="${key}">${value ? esc(formatSlaCountdown(value)) : 'No SLA Plan Assigned'}</small>
+      </div></div>`;
+    body.innerHTML = `
+      ${targetRow('First Response Target', ticket.sla_response_target_at, 'response')}
+      ${targetRow('Resolution Target', ticket.sla_resolution_target_at, 'resolution')}
+      <div class="item"><span>Applied Support Plan</span><strong>${esc(planName)}</strong></div>
+      <div class="item"><span>Configured Response SLA</span><strong>${esc(responseDuration)}</strong></div>
+      <div class="item"><span>Configured Resolution SLA</span><strong>${esc(resolutionDuration)}</strong></div>
+      ${ticket.sla_mode ? `<div class="item"><span>SLA Calendar</span><strong>${esc(ticket.sla_mode)}${ticket.sla_time_zone ? ` · ${esc(ticket.sla_time_zone)}` : ''}</strong></div>` : ''}`;
+    if (window.gpSlaCountdownTimer) window.clearInterval(window.gpSlaCountdownTimer);
+    if (ticket.sla_response_target_at || ticket.sla_resolution_target_at) {
+      window.gpSlaCountdownTimer = window.setInterval(() => {
+        body.querySelectorAll('[data-sla-countdown]').forEach(node => {
+          const key = node.dataset.slaCountdown;
+          const value = key === 'response' ? ticket.sla_response_target_at : ticket.sla_resolution_target_at;
+          node.textContent = value ? formatSlaCountdown(value) : 'No SLA Plan Assigned';
+        });
+      }, 60000);
+    }
+  }
+
   async function handleTicketDetail() {
     const form = getMainForm();
     if (!ticketLookupParam) {
@@ -2771,8 +3390,9 @@
       const h1 = document.querySelector('main h1'); if (h1) h1.textContent = `Ticket ${ticket.ticket_code}`;
       const editLink = [...document.querySelectorAll('a')].find(a => /edit ticket/i.test(a.textContent));
       if (editLink) { editLink.href = `add-ticket.html?id=${encodeURIComponent(ticket.ticket_id)}`; if (['customer', 'agent'].includes(currentUser.role)) editLink.style.display = 'none'; }
+      removeTicketStatusPills();
       const pills = document.querySelectorAll('.inline .badge, .inline .code');
-      pills.forEach(el => { if (/priority/i.test(el.textContent)) el.textContent = `${ticket.priority || 'Medium'} priority`; else if (/open|closed|resolved|progress|pending/i.test(el.textContent)) el.textContent = ticket.status || 'Open'; else if (el.classList.contains('code')) el.textContent = ticket.ticket_code; });
+      pills.forEach(el => { if (/priority/i.test(el.textContent)) el.textContent = `${ticket.priority || 'Medium'} priority`; else if (el.classList.contains('code')) el.textContent = ticket.ticket_code; });
       const headings = [...document.querySelectorAll('h2')];
       headings.forEach(h => { if (/Database connection|Ticket information|Ticket details/i.test(h.textContent)) h.textContent = ticket.subject || 'Ticket details'; });
       const headerCard = [...document.querySelectorAll('.card')].find(c => c.querySelector('h2')?.textContent === (ticket.subject || ''));
@@ -2783,8 +3403,7 @@
         const values = [ticket.customer_name, ticket.project_name, ticket.contract_code || ticket.contract_name, ticket.service_name || ticket.type, ticket.team_name || '—', ticket.assigned || 'Unassigned', ticket.asset_tag];
         fields.forEach((field, i) => { const strong = field.querySelector('strong'); if (strong && values[i] !== undefined) strong.textContent = values[i] || '—'; });
       }
-      const sla = [...document.querySelectorAll('.item')].find(item => /Support plan/i.test(item.textContent));
-      if (sla) { const strong = sla.querySelector('strong'); if (strong) strong.textContent = ticket.plan_name || '—'; }
+      renderTicketSlaOverview(ticket);
       if (form) {
         form.querySelectorAll('.field').forEach(field => { const label = labelForField(field); const key = cfgFieldForTicket(label); if (key) setField(field, ticket[key], file, label); });
         const statusField = [...form.querySelectorAll('.field')].find(field => labelForField(field) === 'status');
@@ -2911,12 +3530,26 @@
     if (!id) { const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Please open this ticket from My Tickets so its ticket number is included.'; document.querySelector('.breadcrumb')?.after(notice); return; }
     try {
       const ticket = await api(`/api/tickets/${encodeURIComponent(id)}`);
+      removeTicketStatusPills();
       const assignedSummary = [...document.querySelectorAll('.item')].find(item => /assigned (team|to)/i.test(item.textContent));
       if (assignedSummary) { const label = assignedSummary.querySelector('span'); const value = assignedSummary.querySelector('strong'); if (label) label.textContent = 'Assigned to'; if (value) value.textContent = ticket.assigned || 'Service Desk'; }
       const heading = document.querySelector('main h1'); if (heading) heading.textContent = `${ticket.ticket_code} · ${ticket.subject}`;
       document.querySelectorAll('.breadcrumb').forEach(b => { if (b.textContent.toLowerCase().includes('ticket')) b.innerHTML = `<a href="my-tickets.html">My tickets</a> / ${esc(ticket.ticket_code)}`; });
-      let replies = await api(`/api/tickets/${ticket.ticket_id}/replies`);
+      const attachmentItems = String(ticket.attachment_reference || '').split(/\r?\n|,\s*(?=\/uploads\/)/).map(value => value.trim()).filter(Boolean);
+      const attachmentHtml = attachmentItems.length ? attachmentItems.map(value => /^\/api\/ticket-attachments\/|^\/uploads\/|^https?:\/\//i.test(value) ? `<a href="${esc(value)}" target="_blank" rel="noopener">${esc(value.split('/').pop() || 'Open attachment')}</a>` : `<span>${esc(value)}</span>`).join('<br>') : '—';
+      const detailCard = document.createElement('section');
+      detailCard.className = 'card gp-customer-ticket-details';
+      detailCard.innerHTML = `<div class="card-head"><div><h2>Ticket details</h2><p class="subtitle">Complete information for your support request.</p></div></div><div class="card-body"><div class="form-grid"><div class="field"><label>Ticket Number</label><strong>${esc(ticket.ticket_code || '—')}</strong></div><div class="field"><label>Priority</label><strong>${esc(ticket.priority || '—')}</strong></div><div class="field"><label>Customer Company</label><strong>${esc(ticket.customer_name || '—')}</strong></div><div class="field"><label>Project</label><strong>${esc(ticket.project_name || '—')}</strong></div><div class="field"><label>Contact</label><strong>${esc(ticket.contact_name || '—')}</strong></div><div class="field"><label>Contract</label><strong>${esc(ticket.contract_code || ticket.contract_name || '—')}</strong></div><div class="field"><label>Support Plan</label><strong>${esc(ticket.plan_name || '—')}</strong></div><div class="field"><label>Request Type</label><strong>${esc(ticket.service_name || ticket.type || '—')}</strong></div><div class="field"><label>Assigned To</label><strong>${esc(ticket.assigned || 'Service Desk')}</strong></div><div class="field"><label>Created</label><strong>${esc(ticket.created_at ? new Date(ticket.created_at).toLocaleString() : ticket.date || '—')}</strong></div><div class="field"><label>Last Updated</label><strong>${esc(ticket.updated_at ? new Date(ticket.updated_at).toLocaleString() : '—')}</strong></div><div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(ticket.description || 'No description provided.')}</div></div><div class="field full"><label>Files and Photos</label><div>${attachmentHtml}</div></div></div></div>`;
       const twoCol = document.querySelector('main .two-col');
+      if (twoCol && !document.querySelector('.gp-customer-ticket-details')) twoCol.parentNode.insertBefore(detailCard, twoCol);
+      if (twoCol && !document.querySelector('.gp-customer-ticket-sla')) {
+        const slaCard = document.createElement('section');
+        slaCard.className = 'card gp-customer-ticket-sla';
+        slaCard.innerHTML = '<div class="card-head"><h2>SLA overview</h2></div><div class="card-body item-list"></div>';
+        twoCol.parentNode.insertBefore(slaCard, twoCol);
+        renderTicketSlaOverview(ticket, slaCard);
+      }
+      let replies = await api(`/api/tickets/${ticket.ticket_id}/replies`);
       if (['resolved', 'closed'].includes(String(ticket.status || '').trim().toLowerCase()) && twoCol && !document.querySelector('[data-resolution-confirmation]')) {
         const confirmation = document.createElement('section');
         confirmation.className = 'card';
@@ -3023,6 +3656,194 @@
     const timer = window.setInterval(refresh, 5000);
     window.addEventListener('pagehide', () => window.clearInterval(timer), { once: true });
   }
+  async function handleProjectDetail() {
+    if (file !== 'project-detail.html') return;
+    if (!idParam) { toast('Open a project from the Projects register.', 'error'); return; }
+    try {
+      const project = await api(`/api/projects/${encodeURIComponent(idParam)}`);
+      const main = document.querySelector('main');
+      const heading = main?.querySelector('h1');
+      if (heading) heading.textContent = project.project_name || 'Project details';
+      const host = main?.querySelector('[data-project-detail]');
+      if (!host) return;
+      const details = [
+        ['Customer Company', project.customer_name], ['Project Code', project.project_code],
+        ['Project Name', project.project_name], ['Project Manager', project.project_manager],
+        ...(currentUser?.role === 'customer' ? [] : [['Project Status', project.status], ['Record Status', project.active === false ? 'Deactivated' : 'Active']]),
+        ['Project Date', project.date], ['Start Date', project.start_date], ['End Date', project.end_date]
+      ];
+      const detailSubtitle = main?.querySelector('[data-project-subtitle]');
+      if (detailSubtitle && currentUser?.role === 'customer') detailSubtitle.textContent = 'Project information';
+      host.innerHTML = `<div class="form-grid">${details.map(([label,value]) => `<div class="field"><label>${esc(label)}</label><strong>${esc(value || '—')}</strong></div>`).join('')}<div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(project.description || 'No description provided.')}</div></div></div>`;
+      const edit = main?.querySelector('[data-project-edit]');
+      if (edit) { if (currentUser?.role === 'admin' && project.project_code) edit.href = `add-project?${encodePublicQueryValue(project.project_code)}`; else if (currentUser?.role !== 'admin') edit.remove(); }
+    } catch (error) {
+      toast(error.message || 'Unable to load project details.', 'error');
+      if (error.status === 404) { const main = document.querySelector('main'); const notice = document.createElement('section'); notice.className = 'notice warning'; notice.textContent = 'This project could not be found.'; main?.appendChild(notice); }
+    }
+  }
+  async function handleRecordDetail() {
+    if (file !== 'record-detail.html') return;
+    const storedContactDetail = readContactContext(contactRecordStorageKey);
+    const isContactRecordRoute = Boolean(contactRecordNameRoute || contactRecordContextMatchesRoute);
+    let resource = isContactRecordRoute ? 'contacts' : String(
+      params.get('resource') || inferredBareRecordResource || storedContactDetail.resource || ''
+    ).toLowerCase();
+    const recordId = params.get('id') || (isContactRecordRoute
+      ? String(storedContactDetail.id || '')
+      : (bareRouteReference || ''));
+    const usesBarePublicRoute = Boolean(bareRouteReference && !params.has('resource') && !params.has('id'));
+    const allowedResources = new Set(['contacts', 'contracts', 'plans', 'services', 'teams', 'users']);
+    const host = document.querySelector('[data-record-detail]');
+    if (!allowedResources.has(resource) || (!recordId && !contactRecordNameRoute) || !host) {
+      if (host) host.innerHTML = '<p class="notice warning">This detail link is incomplete or unsupported.</p>';
+      return;
+    }
+    const labels = {
+      contacts: 'Contact', contracts: 'Contract', plans: 'Support Plan',
+      services: 'Service Catalog Item', teams: 'Support Team', users: 'User Account'
+    };
+    const title = document.querySelector('[data-record-title]');
+    const sub = document.querySelector('[data-record-subtitle]');
+    try {
+      const contactCompanyId = resource === 'contacts'
+        ? String(params.get('customer_id') || params.get('customer') || storedContactDetail.customerId || readContactCompanyId() || '')
+        : '';
+      const contactScopeQuery = contactCompanyId ? `?customer_id=${encodeURIComponent(contactCompanyId)}` : '';
+      const row = contactRecordNameRoute
+        ? await api(`/api/contact-detail-by-name${location.search}`)
+        : isContactRecordRoute
+          ? await api(`/api/contacts/${encodeURIComponent(recordId)}${contactScopeQuery}`)
+          : usesBarePublicRoute
+            ? await api(`/api/record-detail${location.search}`)
+            : await api(`/api/${encodeURIComponent(resource)}/${encodeURIComponent(recordId)}${contactScopeQuery}`);
+      // For bare-name routes, the server's lookup result decides the resource.
+      // This also supports older non-prefixed Contract/Plan codes on refresh.
+      if (row?._resource) resource = String(row._resource).toLowerCase();
+      const resolvedCustomerName = resource === 'contacts'
+        ? String(row.customer_name || contactRecordNameRoute?.customerName || '') : '';
+      // The API's _resource is authoritative for legacy non-prefixed public codes.
+      // Update the active navigation item after the record type has been resolved.
+      const resolvedParentPage = ({
+        contracts: 'contracts.html', plans: 'support-plans.html', teams: 'teams.html',
+        contacts: 'contacts.html'
+      })[resource] || recordDetailParent || 'dashboard.html';
+      document.querySelectorAll('.sidebar .nav a[href]').forEach(link => {
+        let targetPage = '';
+        try { targetPage = new URL(link.getAttribute('href'), location.href).pathname.split('/').pop().toLowerCase(); }
+        catch (_) { return; }
+        if (!targetPage.endsWith('.html')) targetPage += '.html';
+        const active = targetPage === resolvedParentPage;
+        link.classList.toggle('active', active);
+        if (active) link.setAttribute('aria-current', 'page');
+        else link.removeAttribute('aria-current');
+      });
+      if (resource === 'contacts' && row.customer_id) {
+        writeContactCompanyId(row.customer_id);
+        const resolvedContactName = String(row.fullname || row.contact_name || '');
+        const resolvedRouteQuery = contactRecordNameRoute
+          ? rawRouteQuery
+          : String(storedContactDetail.routeQuery || rawRouteQuery);
+        writeContactContext(contactRecordStorageKey, {
+          resource: 'contacts',
+          id: String(row.contact_id),
+          customerId: String(row.customer_id),
+          customerName: String(row.customer_name || resolvedCustomerName || ''),
+          contactName: resolvedContactName,
+          routeQuery: resolvedRouteQuery
+        });
+      }
+      const identity = ({
+        contacts: row.fullname, contracts: row.contract_name || row.contract_code,
+        plans: row.plan_name, services: row.name, teams: row.team_name,
+        users: row.fullname
+      })[resource] || labels[resource];
+      if (title) title.textContent = identity || `${labels[resource]} details`;
+      if (sub) sub.textContent = `${labels[resource]} · Read-only details`;
+      const backHost = document.querySelector('main .top-actions');
+      if (backHost) {
+        backHost.replaceChildren();
+        const back = document.createElement('a');
+        back.className = 'btn';
+        back.textContent = resource === 'contacts' ? '← Back to Company Contacts' : '← Back';
+        back.href = resource === 'contacts' && resolvedCustomerName
+          ? contactCompanyUrl(resolvedCustomerName)
+          : resolvedParentPage;
+        if (resource === 'contacts' && contactCompanyId) back.dataset.contactCompanyBack = contactCompanyId;
+        backHost.appendChild(back);
+        let editHref = '';
+        if (resource === 'contacts' && ['admin', 'agent'].includes(currentUser?.role) && resolvedCustomerName) {
+          editHref = contactEditUrl(resolvedCustomerName, row.fullname || row.contact_name || '');
+        } else if (currentUser?.role === 'admin') {
+          if (resource === 'contracts' && row.contract_code) editHref = `add-contract?${encodePublicQueryValue(row.contract_code)}`;
+          else if (resource === 'plans' && row.plan_code) editHref = `add-support-plan?${encodePublicQueryValue(row.plan_code)}`;
+          else if (resource === 'teams' && row.team_name) editHref = `add-team?${encodePublicQueryValue(row.team_name)}`;
+        }
+        if (editHref) {
+          const edit = document.createElement('a');
+          edit.className = 'btn btn-primary';
+          edit.textContent = resource === 'contacts' ? 'Edit Contact' : `Edit ${labels[resource]}`;
+          edit.href = editHref;
+          backHost.appendChild(edit);
+        }
+      }
+      const hiddenKeys = new Set([
+        'password', 'password_hash', 'two_factor_secret_enc', 'device_token_hash',
+        'two_factor_generation', 'service_code_ids', 'team_ids', 'customer_id',
+        'project_id', 'plan_id', 'team_id', 'code_id', 'contact_id', 'contract_id',
+        'user_id', 'asset_id', 'ticket_id', '_resource'
+      ]);
+      const aliases = {
+        contact_code: 'Contact Number', fullname: 'Contact Name / Full Name',
+        customer_name: 'Customer / Company', department: 'Department', job_title: 'Position',
+        type: 'Contact Type', email: 'Email', phone: 'Phone', note: 'Notes',
+        contract_code: 'Contract Number', contract_name: 'Contract Name',
+        project_name: 'Project', plan_display: 'Support Plan', plan_name: 'Support Plan Name',
+        plan_type: 'Support Plan Type', response_sla: 'Response SLA', resolution_sla: 'Resolution SLA',
+        plan_code: 'Plan Code', name: 'Service Name', category: 'Category',
+        request_order: 'Sort Order', customer_visible: 'Customer Visible',
+        asset_requirement: 'Asset Requirement', mapped_team: 'Mapped Team',
+        auto_assign: 'Auto Assign', assignment_method: 'Assignment Method',
+        team_code: 'Team Code', team_name: 'Team Name', member: 'Team Members',
+        service_names: 'Service Catalog', description: 'Description',
+        role: 'Role', customer_active: 'Customer Company Status', request_type_name: 'Request Type',
+        team_name: 'Support Team', team_names: 'Support Teams', must_change_password: 'Password Change Required',
+        two_factor_enabled: 'Two-Factor Authentication Enabled', two_factor_verified: 'Two-Factor Authentication Verified',
+        active: 'Record Status', created_at: 'Created At', start_date: 'Start Date', end_date: 'End Date',
+        status: 'Status', escalation_level: 'Escalation Level', remote_support: 'Remote Support',
+        onsite_support: 'On-site Support', time_zone: 'Time Zone', sla_mode: 'SLA Calendar Mode',
+        business_start_hour: 'Business Start', business_end_hour: 'Business End', working_days: 'Working Days',
+        response_warning: 'Response Warning %', response_critical: 'Response Critical %',
+        resolution_warning: 'Resolution Warning %', resolution_critical: 'Resolution Critical %',
+        vendor: 'Vendor', model: 'Model', serial_no: 'Serial Number', ip_address: 'IP Address',
+        asset_tag: 'Asset Tag', asset_name: 'Asset Name',
+        notes: 'Notes'
+      };
+      const contactAliasKeys = resource === 'contacts'
+        ? new Set(['contact_name', 'position', 'contact_type'])
+        : new Set();
+      const entries = Object.entries(row).filter(([key, value]) =>
+        !hiddenKeys.has(key) && !contactAliasKeys.has(key) &&
+        !(currentUser?.role === 'customer' && (
+          key === 'active' || (key === 'status' && /^(active|deactivated|inactive)$/i.test(String(value).trim()))
+        )) &&
+        !key.endsWith('_id') && value !== null && value !== undefined && value !== ''
+      );
+      const rowsHtml = entries.map(([key, value]) => {
+        let display = value;
+        if (key === 'active') display = value === false ? 'Deactivated' : 'Active';
+        else if (typeof value === 'boolean') display = value ? 'Yes' : 'No';
+        else if (Array.isArray(value)) display = value.join(', ');
+        else if (typeof value === 'object') display = JSON.stringify(value);
+        return `<div class="gp-record-detail-field"><span>${esc(aliases[key] || key.replace(/_/g, ' ').replace(/\b\w/g, letter => letter.toUpperCase()))}</span><strong>${esc(display)}</strong></div>`;
+      }).join('');
+      host.innerHTML = rowsHtml || '<p class="empty-data">No additional details are available for this record.</p>';
+    } catch (error) {
+      host.innerHTML = `<p class="notice warning">${esc(error.message || 'Unable to load this record.')}</p>`;
+      if (title) title.textContent = `${labels[resource]} details`;
+    }
+  }
+
   async function refreshCustomerDetail() {
     if (!idParam) throw new Error('Open a customer from the Customers register to view its live profile.');
     const customer = await api(`/api/customers/${encodeURIComponent(idParam)}`);
@@ -3044,7 +3865,10 @@
     if (edit) { if (currentUser?.role === 'admin') edit.href = `add-customer.html?id=${customer.customer_id}&edit_customer=1`; else edit.style.display = 'none'; }
     const title = document.querySelector('[data-customer-title]'); if (title) title.textContent = customer.customer_name || 'Customer profile';
     const status = document.querySelector('[data-customer-active]');
-    if (status) { status.textContent = customer.active === false ? 'Inactive' : 'Active customer'; status.className = `badge ${customer.active === false ? 'status-red' : 'status-green'}`; }
+    if (status) {
+      if (currentUser?.role === 'customer') status.remove();
+      else { status.textContent = customer.active === false ? 'Inactive' : 'Active customer'; status.className = `badge ${customer.active === false ? 'status-red' : 'status-green'}`; }
+    }
 
     const fieldValues = { customer_name: customer.customer_name, email: customer.email, phone: customer.phone, address: customer.address, contact_name: customer.contact_name, notes: customer.notes };
     document.querySelectorAll('[data-customer-field]').forEach(el => {
@@ -3082,26 +3906,88 @@
     if (updated) updated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
   }
 
+  async function handleAssetDetail() {
+    if (file !== 'asset-detail.html') return;
+    const host = document.querySelector('[data-asset-info]');
+    const historyBody = document.querySelector('[data-asset-maintenance-body]');
+    const serviceHost = document.querySelector('[data-asset-services]');
+    const title = document.querySelector('[data-asset-title]');
+    const subtitle = document.querySelector('[data-asset-subtitle]');
+    const back = document.querySelector('[data-asset-back]');
+    const edit = document.querySelector('[data-asset-edit]');
+    if (back) back.href = currentUser?.role === 'customer' ? 'user-assets.html' : 'assets.html';
+    if (!idParam) {
+      if (host) host.innerHTML = '<p class="notice warning">Open an asset from My Assets to view its details.</p>';
+      return;
+    }
+    try {
+      const result = await api(`/api/assets/${encodeURIComponent(idParam)}/maintenance-history`);
+      const asset = result.asset || {};
+      if (currentUser?.role === 'customer') {
+        document.querySelector('[data-asset-maintenance-status-heading]')?.remove();
+      }
+      if (title) title.textContent = asset.asset_name || 'Asset details';
+      if (subtitle) subtitle.textContent = [asset.asset_tag, asset.customer_name].filter(Boolean).join(' · ');
+      if (back) back.textContent = currentUser?.role === 'customer' ? '← Back to My Assets' : '← Back to Assets';
+      if (edit) {
+        if (currentUser?.role === 'admin') edit.href = `add-asset.html?id=${encodeURIComponent(asset.asset_id)}`;
+        else edit.remove();
+      }
+      const fields = [
+        ['Asset Tag', asset.asset_tag],
+        ['Asset Name', asset.asset_name],
+        ['Customer / Company', asset.customer_name],
+        ['Project', asset.project_name],
+        ['Type', asset.type],
+        ['Asset Status', asset.status],
+        ['Vendor', asset.vendor],
+        ['Model', asset.model],
+        ['Serial Number', asset.serial_no],
+        ['IP Address', asset.ip_address],
+        ['Service Catalog', asset.service_names],
+      ];
+      if (host) {
+        host.innerHTML = `<div class="form-grid">${fields.map(([label, value]) => `
+          <div class="field"><label>${esc(label)}</label><strong>${esc(value || '—')}</strong></div>`).join('')}
+          <div class="field full"><label>Notes</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(asset.note || 'No additional notes recorded.')}</div></div>
+        </div>`;
+      }
+      const services = Array.isArray(result.services) ? result.services : [];
+      if (serviceHost) {
+        serviceHost.innerHTML = services.length
+          ? `<div class="item-list">${services.map(service => `<div class="item"><div><strong>${esc(service.name)}</strong><small>${esc(service.category || service.code_id || '')}</small></div></div>`).join('')}</div>`
+          : '<p class="subtitle">No linked maintenance services are configured for this asset.</p>';
+      }
+      const maintenance = Array.isArray(result.maintenance_history) ? result.maintenance_history : [];
+      if (historyBody) {
+        historyBody.replaceChildren();
+        maintenance.forEach(entry => {
+          const tr = document.createElement('tr');
+          const dateValue = entry.created_at ? new Date(entry.created_at).toLocaleString() : '—';
+          const ticketLink = ticketHref({ ticket_code: entry.ticket_code });
+          const statusCell = currentUser?.role === 'customer' ? '' : `<td>${badge(entry.status || '—')}</td>`;
+          tr.innerHTML = `<td><a class="ticket-id" href="${esc(ticketLink)}">${esc(entry.ticket_code || '—')}</a></td>
+            <td><strong>${esc(entry.subject || 'Maintenance request')}</strong>${entry.description ? `<span class="sub-cell">${esc(entry.description)}</span>` : ''}</td>
+            <td>${esc(entry.service_name || 'Service request')}</td>
+            <td>${esc(dateValue)}</td>${statusCell}`;
+          historyBody.appendChild(tr);
+        });
+        const emptyRow = document.querySelector('[data-asset-maintenance-empty]');
+        if (emptyRow) emptyRow.hidden = maintenance.length > 0;
+      }
+    } catch (error) {
+      toast(error.message || 'Unable to load asset details.', 'error');
+      if (error.status === 404) {
+        if (host) host.innerHTML = '<p class="notice warning">This asset could not be found or does not belong to your company.</p>';
+        if (historyBody) historyBody.replaceChildren();
+        if (edit) edit.remove();
+      }
+    }
+  }
+
   async function handleEditDetails() {
     if (!idParam) return;
-    if (file === 'asset-detail.html') {
-      try {
-        const asset = await api(`/api/assets/${encodeURIComponent(idParam)}`);
-        const values = [asset.asset_tag, asset.asset_name, asset.customer_name, asset.type, asset.serial_no, asset.note, asset.status];
-        document.querySelectorAll('.item-list .item').forEach((item, i) => { const strong = item.querySelector('strong'); if (strong && values[i] !== undefined) strong.textContent = values[i] || '—'; });
-        const edit = document.querySelector('a[href="add-asset.html"]'); if (edit) { if (currentUser.role === 'admin') edit.href = `add-asset.html?id=${asset.asset_id}`; else edit.style.display = 'none'; }
-        const ticketRows = await api('/api/tickets'); const linked = ticketRows.filter(t => String(t.asset_id) === String(asset.asset_id));
-        const table = [...document.querySelectorAll('table')].find(t => (t.querySelector('thead')?.textContent || '').toLowerCase().includes('ticket'));
-        if (table) renderTable('tickets', linked, table, file);
-      } catch (e) {
-        toast(e.message, 'error');
-        if (e.status === 404) {
-          document.querySelector('.item-list')?.replaceChildren();
-          const main = document.querySelector('main'); const notice = document.createElement('section'); notice.className = 'notice warning'; notice.textContent = 'This asset no longer exists or has been deleted.'; main?.appendChild(notice);
-          const edit = document.querySelector('a[href="add-asset.html"]'); if (edit) edit.remove();
-        }
-      }
-    } else if (file === 'customer-detail.html') {
+    if (file === 'customer-detail.html') {
       try {
         await refreshCustomerDetail();
         if (!window.gpCustomerDetailRefresh) {
@@ -3493,6 +4379,13 @@
     const otherOption = document.createElement('option'); otherOption.value = '__other__'; otherOption.textContent = 'Other (Add new team)'; teamSelect.appendChild(otherOption);
     if ([...teamSelect.options].some(option => option.value === selected)) teamSelect.value = selected;
 
+    const customerField = fields.find(f => labelForField(f) === 'customer company');
+    const customerSelect = customerField?.querySelector('select');
+    if (customerSelect) {
+      const priorCustomer = customerSelect.value;
+      optionRows(customerSelect, lookupData.customers || [], 'customer_id', row => row.customer_name, 'Select Customer company');
+      if (priorCustomer) customerSelect.value = priorCustomer;
+    }
     const requestField = fields.find(f => labelForField(f) === 'request type');
     const requestSelect = requestField?.querySelector('[data-agent-request-select]') || requestField?.querySelector('select');
     // One Support Team and one Request Type per Agent; never allow multi-select.
@@ -3507,7 +4400,11 @@
       if (requestSelect) { requestSelect.disabled = !agent; requestSelect.required = agent; }
     };
     const syncTeam = () => {
-      const agent = String(roleSelect.value || 'customer').toLowerCase() === 'agent';
+      const selectedRole = String(roleSelect.value || 'customer').toLowerCase();
+      const agent = selectedRole === 'agent';
+      const customerRole = selectedRole === 'customer';
+      if (customerField) customerField.style.display = customerRole ? '' : 'none';
+      if (customerSelect) { customerSelect.disabled = !customerRole; customerSelect.required = customerRole; if (!customerRole) customerSelect.value = ''; }
       teamField.style.display = agent ? '' : 'none';
       teamSelect.disabled = !agent;
       teamSelect.required = agent;
@@ -3617,12 +4514,12 @@
     let area = form.querySelector('[data-agent-account-actions]');
     if (!area) { area = document.createElement('div'); area.dataset.agentAccountActions = ''; area.className = 'form-actions'; area.style.justifyContent = 'flex-start'; form.querySelector('.form-actions')?.before(area); }
     if (area.dataset.ready) return; area.dataset.ready = '1';
-    const deactivate = document.createElement('button'); deactivate.type = 'button'; deactivate.className = 'btn'; deactivate.textContent = 'Deactivate Agent';
+    const deactivate = document.createElement('button'); deactivate.type = 'button'; deactivate.className = 'btn btn-deactivate'; deactivate.textContent = 'Deactivate Agent';
     const reset = document.createElement('button'); reset.type = 'button'; reset.className = 'btn btn-primary'; reset.textContent = 'Reset Password';
-    deactivate.addEventListener('click', async () => { const active = await api(`/api/users/${encodeURIComponent(idParam)}`).then(r => r.active).catch(() => true); const confirmed = await confirmDialog(`${active ? 'Deactivate' : 'Activate'} this Agent account?`, ` ${active ? 'Deactivate' : 'Activate'} Agent`); if (!confirmed) return; deactivate.disabled = true; try { const result = await api(`/api/users/${encodeURIComponent(idParam)}/toggle-active`, { method: 'POST' }); toast(result.message); deactivate.textContent = result.active ? 'Deactivate Agent' : 'Activate Agent'; } catch (e) { toast(e.message, 'error'); } finally { deactivate.disabled = false; } });
+    deactivate.addEventListener('click', async () => { const active = await api(`/api/users/${encodeURIComponent(idParam)}`).then(r => r.active).catch(() => true); const confirmed = await confirmDialog(`${active ? 'Deactivate' : 'Activate'} this Agent account?`, ` ${active ? 'Deactivate' : 'Activate'} Agent`); if (!confirmed) return; deactivate.disabled = true; try { const result = await api(`/api/users/${encodeURIComponent(idParam)}/toggle-active`, { method: 'POST' }); toast(result.message); deactivate.textContent = result.active ? 'Deactivate Agent' : 'Activate Agent'; deactivate.classList.toggle('btn-deactivate', result.active); deactivate.classList.toggle('btn-activate', !result.active); } catch (e) { toast(e.message, 'error'); } finally { deactivate.disabled = false; } });
     reset.addEventListener('click', async () => { const confirmed = await confirmDialog('Reset this Agent password and email a temporary password to their registered email address?', 'Reset Agent Password'); if (!confirmed) return; reset.disabled = true; try { const result = await api(`/api/users/${encodeURIComponent(idParam)}/reset-password`, { method: 'POST' }); toast(result.message); } catch (e) { toast(e.message, 'error'); } finally { reset.disabled = false; } });
     area.append(deactivate, reset);
-    api(`/api/users/${encodeURIComponent(idParam)}`).then(user => { deactivate.textContent = user.active ? 'Deactivate Agent' : 'Activate Agent'; }).catch(() => { });
+    api(`/api/users/${encodeURIComponent(idParam)}`).then(user => { deactivate.textContent = user.active ? 'Deactivate Agent' : 'Activate Agent'; deactivate.classList.toggle('btn-deactivate', user.active); deactivate.classList.toggle('btn-activate', !user.active); }).catch(() => { });
   }
   function showAuditDetails(row) {
     if (!row) return;
@@ -3657,6 +4554,9 @@
     const to = document.getElementById('audit-to');
     const form = document.getElementById('audit-filter-form');
     const pageSize = 10;
+    const localToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Yangon', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
+    if (from && !from.value) from.value = localToday;
+    if (to && !to.value) to.value = localToday;
     let auditPage = 1;
     let totalRecords = 0;
     let requestSequence = 0;
@@ -3803,6 +4703,8 @@
     });
     document.getElementById('audit-clear')?.addEventListener('click', () => {
       form?.reset();
+      if (from) from.value = localToday;
+      if (to) to.value = localToday;
       auditPage = 1;
       fetchAuditPage();
     });
@@ -3849,10 +4751,181 @@
     customerEditMode = Boolean(isEdit);
     const title = document.querySelector('main h1'); if (title) title.textContent = isEdit ? 'Edit customer' : 'Add customer';
     const subtitle = document.querySelector('main .subtitle'); if (subtitle) subtitle.textContent = isEdit ? 'Update the customer organization profile' : 'Create a customer organization profile';
-    const intro = document.querySelector('.notice'); if (intro) intro.textContent = isEdit ? 'Edit the company details. The linked Customer login in User Management stays connected through the email address.' : 'Create a customer organization profile and its linked Customer login account. Admin can issue the first sign-in password from User Management using Reset password after SMTP is configured.';
+    const intro = document.querySelector('.notice'); if (intro) intro.textContent = isEdit ? 'Edit the Customer company details. User accounts are assigned to a company separately in User Management.' : 'Create the Customer company first. Then create one or more Customer user accounts and choose this company in User Management.';
     const form = getMainForm(); const submit = form?.querySelector('button[type="submit"]'); if (submit) submit.textContent = isEdit ? 'Save customer changes' : 'Create customer';
   }
 
+  function applyContactFormContext() {
+    if (file !== 'add-contact.html') return;
+    const context = readContactContext(contactFormStorageKey);
+    let customerId = String(context.customerId || readContactCompanyId() || '');
+    if (!customerId && contactFormCompanyNameFromRoute) {
+      const targetName = contactFormCompanyNameFromRoute.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+      const matches = (lookupData.customers || []).filter(customer =>
+        String(customer.customer_name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase() === targetName
+      );
+      if (matches.length > 1) throw new Error(`More than one Customer company is named "${contactFormCompanyNameFromRoute}".`);
+      if (matches.length === 1) customerId = String(matches[0].customer_id);
+    }
+    if (!customerId || idParam || contactRecordNameRoute) return;
+    const form = getMainForm();
+    const customerField = [...(form?.querySelectorAll('.field') || [])]
+      .find(field => labelForField(field) === 'customer / company');
+    const select = customerField?.querySelector('select');
+    if (select) {
+      select.value = customerId;
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+  }
+
+  function installContactNavigationState() {
+    if (document.documentElement.dataset.gpContactNavigationInstalled === '1') return;
+    document.documentElement.dataset.gpContactNavigationInstalled = '1';
+    // Capture the navigation click before any generic row/link handler can
+    // stop propagation. The tab-scoped Contact context must be written before
+    // the browser follows the public name-based URL.
+    document.addEventListener('click', event => {
+      const companyView = event.target.closest('[data-contact-company-view]');
+      if (companyView) {
+        const customerId = companyView.getAttribute('data-contact-company-view');
+        writeContactCompanyId(customerId);
+        try { sessionStorage.removeItem(contactRecordStorageKey); sessionStorage.removeItem(contactFormStorageKey); } catch (_) { }
+        return;
+      }
+      const recordView = event.target.closest('[data-contact-record-view]');
+      if (recordView) {
+        const contactId = recordView.getAttribute('data-contact-record-view');
+        const customerId = recordView.getAttribute('data-contact-company-id') || readContactCompanyId();
+        let routeQuery = recordView.getAttribute('data-contact-route-query') || '';
+        if (!routeQuery) {
+          try { routeQuery = new URL(recordView.href, location.href).search.slice(1); } catch (_) { }
+        }
+        writeContactCompanyId(customerId);
+        writeContactContext(contactRecordStorageKey, {
+          resource: 'contacts',
+          id: contactId,
+          customerId,
+          customerName: recordView.getAttribute('data-contact-company-name') || '',
+          contactName: recordView.getAttribute('data-contact-name') || '',
+          routeQuery
+        });
+        return;
+      }
+      const editContact = event.target.closest('[data-contact-edit]');
+      if (editContact) {
+        const contactId = editContact.getAttribute('data-contact-edit');
+        const customerId = editContact.getAttribute('data-contact-company-id') || readContactCompanyId();
+        writeContactCompanyId(customerId);
+        writeContactContext(contactFormStorageKey, { contactId, customerId });
+        return;
+      }
+      const addForCompany = event.target.closest('[data-contact-add-company]');
+      if (addForCompany) {
+        const customerId = addForCompany.getAttribute('data-contact-add-company');
+        writeContactCompanyId(customerId);
+        writeContactContext(contactFormStorageKey, { contactId: '', customerId });
+        return;
+      }
+      const generalContactAdd = event.target.closest('a[href="add-contact"]:not([data-contact-edit]):not([data-contact-add-company])');
+      if (generalContactAdd) {
+        writeContactContext(contactFormStorageKey, { contactId: '', customerId: '' });
+        return;
+      }
+      const companyBack = event.target.closest('[data-contact-company-back]');
+      if (companyBack) {
+        const customerId = companyBack.getAttribute('data-contact-company-back');
+        writeContactCompanyId(customerId);
+        try { sessionStorage.removeItem(contactRecordStorageKey); sessionStorage.removeItem(contactFormStorageKey); } catch (_) { }
+        return;
+      }
+      const directoryBack = event.target.closest('[data-contact-directory-back]');
+      if (directoryBack) {
+        writeContactCompanyId('');
+        try { sessionStorage.removeItem(contactRecordStorageKey); sessionStorage.removeItem(contactFormStorageKey); } catch (_) { }
+      }
+    }, true);
+  }
+
+  function preserveContactCompanyOnFormNavigation() {
+    if (file !== 'add-contact.html') return;
+    const context = readContactContext(contactFormStorageKey);
+    const customerId = String(context.customerId || readContactCompanyId() || resolvedContactFormRecord?.customer_id || '');
+    const companyName = String(
+      resolvedContactFormRecord?.customer_name ||
+      (lookupData.customers || []).find(company => String(company.customer_id) === customerId)?.customer_name ||
+      contactFormNameRoute?.customerName || contactFormCompanyNameFromRoute || ''
+    );
+    if (!companyName) return;
+    const target = contactCompanyUrl(companyName);
+    document.querySelectorAll('main .topbar a[href], main .form-actions a[href]').forEach(link => {
+      let targetPage = '';
+      try { targetPage = new URL(link.getAttribute('href'), location.href).pathname.split('/').pop().replace(/\.html$/i, '').toLowerCase(); }
+      catch (_) { return; }
+      if (targetPage !== 'contacts') return;
+      link.href = target;
+      if (customerId) link.dataset.contactCompanyBack = customerId;
+    });
+  }
+
+  function ensureBackButton() {
+    const topbar = document.querySelector('main .topbar');
+    if (!topbar || topbar.querySelector('.gp-back-button') || [...topbar.querySelectorAll('a,button')].some(el => /back/i.test(el.textContent || ''))) return;
+    const actions = topbar.querySelector('.top-actions') || topbar;
+    const routes = {
+      'ticket-detail.html': 'tickets.html', 'user-ticket-detail.html': 'my-tickets.html',
+      'customer-detail.html': 'customers.html', 'project-detail.html': 'projects.html',
+      'asset-detail.html': 'assets.html', 'record-detail.html': recordDetailParent || 'dashboard.html', 'role-user.html': 'roles-access.html',
+      'add-ticket.html': 'tickets.html', 'user-create-ticket.html': 'my-tickets.html',
+      'add-customer.html': 'customers.html', 'add-project.html': 'projects.html',
+      'add-contract.html': 'contracts.html', 'add-support-plan.html': 'support-plans.html',
+      'add-service.html': 'service-catalog.html', 'add-request-type.html': 'service-catalog.html',
+      'add-contact.html': 'contacts.html', 'add-asset.html': 'assets.html',
+      'add-user.html': 'users.html', 'add-team.html': 'teams.html', 'add-role.html': 'roles-access.html',
+      'change-password.html': homeByRole[currentUser?.role] || 'login.html'
+    };
+    let target = routes[file];
+    let contactCompanyBackId = '';
+    if (file === 'add-contact.html') {
+      const context = readContactContext(contactFormStorageKey);
+      contactCompanyBackId = String(context.customerId || readContactCompanyId() || resolvedContactFormRecord?.customer_id || '');
+      const companyName = String(
+        resolvedContactFormRecord?.customer_name ||
+        (lookupData.customers || []).find(company => String(company.customer_id) === contactCompanyBackId)?.customer_name ||
+        contactFormNameRoute?.customerName || contactFormCompanyNameFromRoute || ''
+      );
+      if (companyName) target = contactCompanyUrl(companyName);
+    }
+    if (file === 'record-detail.html' && recordDetailParent === 'contacts.html') {
+      const context = readContactContext(contactRecordStorageKey);
+      contactCompanyBackId = String(context.customerId || readContactCompanyId() || '');
+      if (contactCompanyBackId) target = 'contacts';
+    }
+    if (!target) return;
+    const back = document.createElement('a'); back.className = 'btn gp-back-button'; back.href = target; back.textContent = '← Back'; back.setAttribute('aria-label', 'Go back to the previous module');
+    if (contactCompanyBackId) back.dataset.contactCompanyBack = contactCompanyBackId;
+    else if (file === 'contacts.html' && readContactCompanyId()) back.dataset.contactDirectoryBack = '1';
+    actions.prepend(back);
+  }
+  function restoreSidebarNavigation() {
+    const nav = document.querySelector('.sidebar .nav');
+    if (!nav) return;
+    const key = 'gpSidebarScrollTop';
+    const save = () => { try { sessionStorage.setItem(key, String(nav.scrollTop)); } catch (_) { } };
+    nav.addEventListener('scroll', save, { passive: true });
+    document.addEventListener('click', event => { if (event.target.closest('.sidebar .nav a')) save(); }, true);
+    window.addEventListener('pagehide', save);
+    try {
+      const saved = Math.max(0, Number(sessionStorage.getItem(key) || 0));
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        nav.scrollTop = saved;
+        const active = nav.querySelector('a.active');
+        if (active) {
+          const navRect = nav.getBoundingClientRect(); const itemRect = active.getBoundingClientRect();
+          if (itemRect.top < navRect.top || itemRect.bottom > navRect.bottom) active.scrollIntoView({ block: 'nearest' });
+        }
+      }));
+    } catch (_) { }
+  }
   function installResponsiveNavigation() {
     const sidebar = document.querySelector('.sidebar');
     const main = document.querySelector('.main');
@@ -3917,17 +4990,18 @@
       return;
     }
     if (!profileAndGuard()) return;
+    installContactNavigationState();
+    ensureBackButton();
+    preserveContactCompanyOnFormNavigation();
+    restoreSidebarNavigation();
     if (file === 'tickets.html' && Number(params.get('consolidated') || 0) > 0) {
       const count = Number(params.get('consolidated'));
       toast(`${count} duplicate ticket${count === 1 ? ' was' : 's were'} closed for the same Project and Request Type.`);
       const cleanUrl = new URL(location.href); cleanUrl.searchParams.delete('consolidated'); history.replaceState({}, '', cleanUrl);
     }
     if (file === 'customers.html' && params.get('customer_created') === '1') {
-      const linked = params.get('linked_user_created') === '1';
-      toast(linked
-        ? 'Customer created. A linked Customer login was added to User Management. Use Reset password to issue the first sign-in password.'
-        : 'Customer profile created and linked to the existing Customer login.');
-      const cleanUrl = new URL(location.href); cleanUrl.searchParams.delete('customer_created'); cleanUrl.searchParams.delete('linked_user_created'); history.replaceState({}, '', cleanUrl);
+      toast('Customer company created. Add its Customer user account separately in User Management.');
+      const cleanUrl = new URL(location.href); cleanUrl.searchParams.delete('customer_created'); history.replaceState({}, '', cleanUrl);
     }
     installResponsiveNavigation();
     document.querySelectorAll('.compact-alert,.alert-button,[data-alert]').forEach(el => el.remove());
@@ -3953,6 +5027,7 @@
     }
     activeFormConfig = cfg;
     configureSelects();
+    applyContactFormContext();
     setupUserTeamField();
     setupTeamMembersField();
     setupOtherSupportPlanType();
@@ -3962,7 +5037,10 @@
     setupDateConstraints();
     setupPhoneEmailValidation();
     if (cfg && !cfg.alwaysUpdate) {
-      try { await fillEditForm(cfg); } catch (e) {
+      try {
+        await fillEditForm(cfg);
+        preserveContactCompanyOnFormNavigation();
+      } catch (e) {
         toast(e.message, 'error');
         if (e.status === 404 && idParam) {
           const form = getMainForm();
@@ -3986,9 +5064,16 @@
       setupPrimaryContactRule();
     }
     if (file === 'ticket-detail.html') { await handleTicketDetail(); await handleStaffTicketConversation(); }
-    if (file === 'user-create-ticket.html') await handleCustomerCreateTicket();
+    if (file === 'user-create-ticket.html') {
+      const heading = document.querySelector('main h1');
+      if (heading) heading.textContent = 'My Tickets — New Request';
+      await handleCustomerCreateTicket();
+    }
     if (file === 'user-ticket-detail.html') await handleTicketConversation();
-    if (file === 'asset-detail.html' || file === 'customer-detail.html') await handleEditDetails();
+    if (file === 'asset-detail.html') await handleAssetDetail();
+    if (file === 'customer-detail.html') await handleEditDetails();
+    if (file === 'project-detail.html') await handleProjectDetail();
+    if (file === 'record-detail.html') await handleRecordDetail();
     if (file === 'email-notifications.html') {
       try { await handleEmailPage(); }
       finally { document.documentElement.classList.remove('gp-email-role-pending'); }
