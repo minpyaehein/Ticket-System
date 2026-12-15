@@ -2,8 +2,7 @@
 
 from pathlib import Path
 
-from sqlalchemy import create_engine, select, func, inspect, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import create_engine, func, inspect, select
 from sqlalchemy.orm import sessionmaker
 
 import main
@@ -60,7 +59,7 @@ def test_contact_name_is_required_when_a_name_is_submitted():
         raise AssertionError("A blank contact name should be rejected")
 
 
-def test_support_plan_is_reusable_and_duplicate_active_customer_contracts_are_deactivated():
+def test_support_plan_is_reusable_and_duplicate_project_links_are_repaired():
     db = make_session()
     try:
         mama = main.Customer(customer_name="Mama", email="mama@example.com")
@@ -71,30 +70,43 @@ def test_support_plan_is_reusable_and_duplicate_active_customer_contracts_are_de
         db.add(shared_plan)
         db.flush()
         project_one = main.Project(
-            project_code="PRJ-ONE", project_name="Mama Project",
-            customer_id=mama.customer_id, status="Active",
+            project_code="PRJ-ONE",
+            project_name="Mama Project",
+            customer_id=mama.customer_id,
+            status="Active",
         )
         project_two = main.Project(
-            project_code="PRJ-TWO", project_name="Zinn Project",
-            customer_id=zinn.customer_id, status="Active",
+            project_code="PRJ-TWO",
+            project_name="Zinn Project",
+            customer_id=zinn.customer_id,
+            status="Active",
         )
         db.add_all([project_one, project_two])
         db.flush()
 
         first = main.Contract(
-            contract_code="CTR-ONE", contract_name="Mama Active Contract",
-            customer_id=mama.customer_id, project_id=project_one.project_id,
-            plan_id=shared_plan.plan_id, active=True,
+            contract_code="CTR-ONE",
+            contract_name="Mama Active Contract",
+            customer_id=mama.customer_id,
+            project_id=project_one.project_id,
+            plan_id=shared_plan.plan_id,
+            active=True,
         )
         second = main.Contract(
-            contract_code="CTR-TWO", contract_name="Mama Duplicate Contract",
-            customer_id=mama.customer_id, project_id=project_one.project_id,
-            plan_id=shared_plan.plan_id, active=True,
+            contract_code="CTR-TWO",
+            contract_name="Mama Second Contract",
+            customer_id=mama.customer_id,
+            project_id=project_one.project_id,
+            plan_id=shared_plan.plan_id,
+            active=True,
         )
         third = main.Contract(
-            contract_code="CTR-THREE", contract_name="Zinn Contract",
-            customer_id=zinn.customer_id, project_id=project_two.project_id,
-            plan_id=shared_plan.plan_id, active=True,
+            contract_code="CTR-THREE",
+            contract_name="Zinn Contract",
+            customer_id=zinn.customer_id,
+            project_id=project_two.project_id,
+            plan_id=shared_plan.plan_id,
+            active=True,
         )
         db.add_all([first, second, third])
         db.flush()
@@ -102,45 +114,54 @@ def test_support_plan_is_reusable_and_duplicate_active_customer_contracts_are_de
         repaired = main.repair_legacy_contract_one_to_one_links(db)
         db.commit()
 
-        assert repaired["project_id"] == [(second.contract_id, project_one.project_id)]
-        assert repaired["customer_id"] == [(second.contract_id, mama.customer_id)]
+        assert repaired == {
+            "project_id": [(second.contract_id, project_one.project_id)]
+        }
         assert db.scalar(select(func.count(main.Contract.contract_id))) == 3
         assert first.project_id == project_one.project_id
         assert second.project_id is None
         assert third.project_id == project_two.project_id
         assert first.plan_id == second.plan_id == third.plan_id == shared_plan.plan_id
-        assert first.active is True and second.active is False and third.active is True
+        assert first.active is True and second.active is True and third.active is True
 
         # A second startup pass is idempotent; shared Plan links remain unchanged.
         second_pass = main.repair_legacy_contract_one_to_one_links(db)
-        assert second_pass == {"project_id": [], "customer_id": []}
+        assert second_pass == {"project_id": []}
         db.commit()
 
         main.ensure_contract_relationship_indexes(db.get_bind())
-        index_names = {item["name"] for item in inspect(db.get_bind()).get_indexes("contracts")}
+        index_names = {
+            item["name"] for item in inspect(db.get_bind()).get_indexes("contracts")
+        }
         assert "ux_contracts_project_id" in index_names
-        assert "ux_contracts_customer_active" in index_names
+        assert "ux_contracts_customer_active" not in index_names
         assert "ux_contracts_plan_id" not in index_names
 
-        # The database allows the same Plan to be reused by another Customer.
-        another_customer = main.Customer(customer_name="Hla Hla", email="hlahla@example.com")
+        # A Customer may hold multiple distinct active Contracts, and another
+        # Customer may reuse the same Support Plan.
+        another_mama_contract = main.Contract(
+            contract_code="CTR-FOUR",
+            contract_name="Mama Third Contract",
+            customer_id=mama.customer_id,
+            plan_id=shared_plan.plan_id,
+            active=True,
+        )
+        another_customer = main.Customer(
+            customer_name="Hla Hla", email="hlahla@example.com"
+        )
         db.add(another_customer)
         db.flush()
-        db.add(main.Contract(
-            contract_name="Hla Hla Contract", customer_id=another_customer.customer_id,
-            plan_id=shared_plan.plan_id, active=True,
-        ))
+        another_customer_contract = main.Contract(
+            contract_code="CTR-FIVE",
+            contract_name="Hla Hla Contract",
+            customer_id=another_customer.customer_id,
+            plan_id=shared_plan.plan_id,
+            active=True,
+        )
+        db.add_all([another_mama_contract, another_customer_contract])
         db.commit()
-
-        # The database, not only the UI/API, rejects a second active Contract
-        # for the same Customer. Historical inactive Contract rows remain allowed.
-        second.active = True
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-        else:
-            raise AssertionError("The database accepted two active Contracts for one Customer")
+        assert another_mama_contract.active is True
+        assert another_customer_contract.plan_id == shared_plan.plan_id
     finally:
         db.close()
 
@@ -207,15 +228,15 @@ def test_ticket_tables_and_details_do_not_render_ticket_status_badges_or_actions
     ticket_detail_html = Path(main.BASE_DIR / "ticket-detail.html").read_text(
         encoding="utf-8"
     )
-    customer_ticket_detail_html = Path(main.BASE_DIR / "user-ticket-detail.html").read_text(
-        encoding="utf-8"
-    )
+    customer_ticket_detail_html = Path(
+        main.BASE_DIR / "user-ticket-detail.html"
+    ).read_text(encoding="utf-8")
     app_js = Path(main.BASE_DIR / "js" / "app.js").read_text(encoding="utf-8")
     assert "TICKET STATUS" not in tickets_html
     assert "TICKET STATUS" not in customer_tickets_html
-    assert 'badge progress' not in customer_tickets_html
+    assert "badge progress" not in customer_tickets_html
     assert 'badge closed">Closed' not in ticket_detail_html
-    assert 'badge progress' not in customer_ticket_detail_html
+    assert "badge progress" not in customer_ticket_detail_html
     assert "new Set(['customers', 'projects'" in app_js
     assert "!['tickets', 'users', 'customers'" in app_js
     assert "resource === 'tickets'" in app_js and "statusIndexes" in app_js
@@ -341,9 +362,7 @@ def test_contact_list_and_detail_api_are_strictly_scoped_to_selected_company():
 def test_contact_put_updates_name_position_phone_and_email_in_database():
     db = make_session()
     try:
-        customer = main.Customer(
-            customer_name="Zinn Company", email="zinn@example.com"
-        )
+        customer = main.Customer(customer_name="Zinn Company", email="zinn@example.com")
         admin = main.User(
             fullname="Admin User",
             email="admin@example.com",
@@ -397,9 +416,7 @@ def test_admin_sidebar_is_marked_server_ready_without_rebuilding_admin_links():
     request = make_request_with_cookies(
         b"gp_profile_email=admin%40example.com; gp_profile_name=Admin%20User"
     )
-    admin_html = main.render_role_specific_sidebar(
-        source, "admin", "projects", request
-    )
+    admin_html = main.render_role_specific_sidebar(source, "admin", "projects", request)
     assert 'data-gp-server-role="admin"' in admin_html
     assert 'data-gp-cached-role="admin"' in admin_html
     assert 'href="users.html"' in admin_html

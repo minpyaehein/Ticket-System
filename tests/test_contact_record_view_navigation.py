@@ -1,4 +1,5 @@
 """Regression coverage for Contact View routing and its company-specific Back link."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -111,13 +112,25 @@ def test_frontend_remembers_the_clicked_contact_route_and_returns_to_its_company
     contacts_html = (base / "contacts.html").read_text(encoding="utf-8")
     detail_html = (base / "record-detail.html").read_text(encoding="utf-8")
 
-    assert "data-contact-route-query=\"${esc(viewRouteQuery)}\"" in app_js
+    assert 'data-contact-route-query="${esc(viewRouteQuery)}"' in app_js
     assert "contactRecordContextMatchesRoute" in app_js
-    assert "const isContactRecordRoute = Boolean(contactRecordNameRoute || contactRecordContextMatchesRoute);" in app_js
-    assert "api(`/api/contacts/${encodeURIComponent(recordId)}${contactScopeQuery}`)" in app_js
+    assert (
+        "const isContactRecordRoute = Boolean(contactRecordNameRoute || contactRecordContextMatchesRoute);"
+        in app_js
+    )
+    assert (
+        "api(`/api/contacts/${encodeURIComponent(recordId)}${contactScopeQuery}`)"
+        in app_js
+    )
     assert "contactCompanyUrl(resolvedCustomerName)" in app_js
-    assert "routeQuery" in app_js and "writeContactContext(contactRecordStorageKey" in app_js
-    assert "    }, true);\n  }\n\n  function preserveContactCompanyOnFormNavigation" in app_js
+    assert (
+        "routeQuery" in app_js
+        and "writeContactContext(contactRecordStorageKey" in app_js
+    )
+    assert (
+        "    }, true);\n  }\n\n  function preserveContactCompanyOnFormNavigation"
+        in app_js
+    )
     assert "clickedContactContextMatches" in main_py
     assert "20261215-agent-activation-admin-only-1" in contacts_html
     assert "20261215-agent-activation-admin-only-1" in detail_html

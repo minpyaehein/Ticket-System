@@ -61,6 +61,7 @@
     .replace(/[!'()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`);
   const decodeContactNamePart = value => decodeURIComponent(String(value || '').replace(/\+/g, '%20'));
   const contactCompanyUrl = customerName => `contacts?${encodeContactNamePart(customerName)}`;
+  const legacyContactCompanyUrl = customerId => `contacts.html?customer=${encodeURIComponent(customerId)}`;
   const contactPairQuery = (customerName, contactName) =>
     `${encodeContactNamePart(customerName)}'s${encodeContactNamePart(contactName)}`;
   const contactRecordUrl = (customerName, contactName) =>
@@ -251,6 +252,7 @@
           writeContactCompanyId('');
           try { sessionStorage.removeItem(contactRecordStorageKey); sessionStorage.removeItem(contactFormStorageKey); } catch (_) { }
           contactModuleState.selectedCustomerId = '';
+          contactModuleState.selectedCustomerIds = [];
           contactModuleState.searchTerm = '';
           const searchInput = document.querySelector('main .filters input');
           if (searchInput) searchInput.value = '';
@@ -502,6 +504,7 @@
     companies: [],
     contacts: [],
     selectedCustomerId: '',
+    selectedCustomerIds: [],
     searchTerm: ''
   };
 
@@ -2069,7 +2072,8 @@
   // HTML builders as well as the API so no module renderer can accidentally
   // expose an Agent-facing toggle.
   function activeToggleAction(resource, id, active = true) {
-    if (currentUser?.role !== 'admin') return '';
+    const canManage = currentUser?.role === 'admin';
+    if (!canManage) return '';
     const label = active === false ? 'Activate' : 'Deactivate';
     const tone = active === false ? 'btn-activate' : 'btn-deactivate';
     return `<button type="button" class="btn btn-sm ${tone}" data-toggle-resource-active="${esc(resource)}" data-toggle-id="${esc(id)}">${label}</button>`;
@@ -2079,6 +2083,14 @@
     const label = active === false ? 'Activate' : 'Deactivate';
     const tone = active === false ? 'btn-activate' : 'btn-deactivate';
     return `<button type="button" class="btn btn-sm ${tone}" data-toggle-customer-active="${esc(id)}">${label}</button>`;
+  }
+  function customerGroupToggleAction(customerIds, active = true) {
+    if (currentUser?.role !== 'admin') return '';
+    const ids = [...new Set((Array.isArray(customerIds) ? customerIds : [customerIds]).map(Number).filter(id => Number.isInteger(id) && id > 0))];
+    if (!ids.length) return '';
+    const label = active === false ? 'Activate' : 'Deactivate';
+    const tone = active === false ? 'btn-activate' : 'btn-deactivate';
+    return `<button type="button" class="btn btn-sm ${tone}" data-toggle-customer-group-active="${esc(ids.join(','))}">${label}</button>`;
   }
   function userToggleAction(kind, id, active = true) {
     if (currentUser?.role !== 'admin') return '';
@@ -2370,6 +2382,37 @@
     );
   }
 
+  function normalizeContactCompanyName(name) {
+    return String(name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+  }
+
+  function groupContactCompanies(companies) {
+    const groups = new Map();
+    (Array.isArray(companies) ? companies : []).forEach(company => {
+      if (!company || company.customer_id === null || company.customer_id === undefined) return;
+      const normalizedName = normalizeContactCompanyName(company.customer_name);
+      if (!normalizedName) return;
+      if (!groups.has(normalizedName)) {
+        groups.set(normalizedName, {
+          customer_name: String(company.customer_name || '').trim(),
+          normalized_name: normalizedName,
+          customer_ids: [],
+          companies: [],
+          active: true
+        });
+      }
+      const group = groups.get(normalizedName);
+      const customerId = Number(company.customer_id);
+      if (!group.customer_ids.includes(customerId)) group.customer_ids.push(customerId);
+      group.companies.push(company);
+      group.active = group.active && company.active !== false;
+      if (!group.customer_name && company.customer_name) group.customer_name = String(company.customer_name).trim();
+    });
+    return [...groups.values()]
+      .map(group => ({ ...group, customer_ids: group.customer_ids.sort((a, b) => a - b) }))
+      .sort((a, b) => a.customer_name.localeCompare(b.customer_name));
+  }
+
   function countContactsByCustomer(rows) {
     // Count the actual contact rows returned by the Contacts API. Do not use
     // contacts_count from a cached/older Customer response, which could show
@@ -2388,7 +2431,7 @@
     return new Map([...idsByCustomer.entries()].map(([customerId, ids]) => [customerId, ids.size]));
   }
 
-  function renderContactsModule(rows, companies, table, selectedCustomerId = '', searchTerm = '') {
+  function renderContactsModule(rows, companies, table, selectedCustomerId = '', searchTerm = '', selectedCustomerIds = []) {
     const tbody = table?.querySelector('tbody');
     const head = table?.querySelector('thead');
     if (!tbody || !head) return { companies: 0, contacts: 0 };
@@ -2401,10 +2444,12 @@
     const subtitle = cardHead?.querySelector('p');
     const addLink = cardHead?.querySelector('a[href*="add-contact"]');
     const directoryCompanies = uniqueContactDirectoryCompanies(companies);
-    const contactCounts = countContactsByCustomer(rows);
+    const allCompanyGroups = groupContactCompanies(directoryCompanies);
+    const selectedGroupIds = (Array.isArray(selectedCustomerIds) ? selectedCustomerIds : [])
+      .map(value => String(value)).filter(Boolean);
     tbody.replaceChildren();
 
-    // LEVEL 1: Customer Directory. One row per Customer ID. The only row
+    // LEVEL 1: Customer Directory. One row per normalized company group. The only row
     // actions are View and (Admin only) Activate/Deactivate. There is no Edit.
     if (!selectedCustomerId) {
       head.innerHTML = '<tr><th>CUSTOMER / COMPANY</th><th>TOTAL CONTACTS</th><th>STATUS</th><th>ACTIONS</th></tr>';
@@ -2420,44 +2465,54 @@
         addLink.style.display = currentUser?.role === 'admin' ? '' : 'none';
       }
 
-      const visibleCompanies = !query ? directoryCompanies : directoryCompanies.filter(company => {
-        const companyId = String(company.customer_id);
-        if (matchesSearch(company.customer_name)) return true;
+      const companyGroups = !query ? allCompanyGroups : allCompanyGroups.filter(group => {
+        if (matchesSearch(group.customer_name)) return true;
+        const groupIds = new Set(group.customer_ids.map(String));
         return allContacts.some(contact =>
-          String(contact?.customer_id ?? contact?.company_id ?? '') === companyId &&
+          groupIds.has(String(contact?.customer_id ?? contact?.company_id ?? '')) &&
           [contact.fullname, contact.contact_name, contact.name, contact.email, contact.phone, contact.type, contact.job_title].some(matchesSearch)
         );
       });
-      visibleCompanies.forEach(company => {
-        const customerId = String(company.customer_id);
-        // Count every actual Contact row for this exact Customer ID. Search
-        // filters visible companies only; it never changes the total count.
-        const contactCount = contactCounts.get(customerId) || 0;
-        const companyHref = contactCompanyUrl(company.customer_name || '');
-        const viewAction = `<a class="btn btn-sm btn-view" href="${esc(companyHref)}" data-contact-company-view="${esc(customerId)}">View</a>`;
+      companyGroups.forEach(group => {
+        // One directory row represents every legacy Customer row sharing the same normalized company name.
+        const linked = group.customer_ids.flatMap(customerId =>
+          allContacts.filter(contact => String(contact?.customer_id ?? contact?.company_id ?? '') === String(customerId))
+        );
+        const representativeId = group.companies.find(company => company.active !== false)?.customer_id ?? group.customer_ids[0];
+        const companyHref = group.customer_name
+          ? contactCompanyUrl(group.customer_name)
+          : legacyContactCompanyUrl(representativeId);
+        const viewAction = actionLink(companyHref, 'View', 'btn btn-sm btn-view');
         const actions = [
           viewAction,
-          currentUser?.role === 'admin' ? customerToggleAction(customerId, company.active !== false) : ''
+          currentUser?.role === 'admin' ? customerGroupToggleAction(group.customer_ids, group.active) : ''
         ].filter(Boolean).join(' ');
         const tr = document.createElement('tr');
-        tr.dataset.gpRowId = customerId;
-        tr.innerHTML = `<td><a class="ticket-id" href="${esc(companyHref)}" data-contact-company-view="${esc(customerId)}">${esc(company.customer_name || 'Unnamed Company')}</a></td><td><strong>${contactCount}</strong></td><td>${badge(company.active === false ? 'Deactivated' : 'Active')}</td><td>${actions}</td>`;
+        tr.dataset.gpRowId = String(representativeId);
+        tr.innerHTML = `<td><a class="ticket-id" href="${esc(companyHref)}" data-contact-company-view="${esc(representativeId)}">${esc(group.customer_name || 'Unnamed Company')}</a></td><td><strong>${linked.length}</strong></td><td>${badge(group.active ? 'Active' : 'Deactivated')}</td><td>${actions}</td>`;
         tbody.appendChild(tr);
       });
-      if (!visibleCompanies.length) {
+      if (!companyGroups.length) {
         const message = query ? 'No Customer companies match your search.' : 'No Customer companies found. Create a Customer company first, then add its contacts.';
         tbody.innerHTML = `<tr><td class="empty-data" colspan="4">${esc(message)}</td></tr>`;
       }
-      return { companies: visibleCompanies.length, totalCompanies: directoryCompanies.length, contacts: allContacts.length };
+      return { companies: companyGroups.length, totalCompanies: allCompanyGroups.length, contacts: allContacts.length };
     }
 
     // LEVEL 2: Company-specific Contacts. The URL carries one Customer ID,
     // and this page displays only contacts whose customer_id equals that ID.
     const customerId = String(selectedCustomerId);
-    const company = directoryCompanies.find(item => String(item.customer_id) === customerId);
-    const companyName = company?.customer_name || 'Customer';
+    const selectedGroup = allCompanyGroups.find(group =>
+      group.customer_ids.some(id => String(id) === customerId)
+    );
+    const company = selectedGroup?.companies?.[0] || directoryCompanies.find(item => String(item.customer_id) === customerId);
+    const companyName = selectedGroup?.customer_name || company?.customer_name || 'Customer';
+    const activeRepresentative = selectedGroup?.companies?.find(item => item.active !== false);
+    const selectedIds = new Set(
+      (selectedGroupIds.length ? selectedGroupIds : (selectedGroup?.customer_ids || [customerId]).map(String))
+    );
     const allSelectedContacts = allContacts
-      .filter(contact => String(contact?.customer_id ?? contact?.company_id ?? '') === customerId)
+      .filter(contact => selectedIds.has(String(contact?.customer_id ?? contact?.company_id ?? '')))
       .sort((a, b) =>
         String(a.type || '').localeCompare(String(b.type || '')) ||
         String(a.fullname || a.contact_name || '').localeCompare(String(b.fullname || b.contact_name || ''))
@@ -2484,7 +2539,7 @@
     }
     if (addLink) {
       addLink.href = `add-contact?${encodeContactNamePart(companyName)}`;
-      addLink.dataset.contactAddCompany = customerId;
+      addLink.dataset.contactAddCompany = String(activeRepresentative?.customer_id ?? customerId);
       addLink.textContent = '+ Add Contact';
       addLink.style.display = currentUser?.role === 'admin' ? '' : 'none';
     }
@@ -2496,15 +2551,16 @@
         .filter(Boolean).join(' · ');
       const type = contact.type || contact.contact_type || 'General';
       const contactDisplayName = contact.fullname || contact.contact_name || contact.name || '';
+      const contactCustomerId = String(contact.customer_id ?? contact.company_id ?? customerId);
       const viewHref = contactRecordUrl(companyName, contactDisplayName);
       const viewRouteQuery = contactPairQuery(companyName, contactDisplayName);
       const editHref = contactEditUrl(companyName, contactDisplayName);
-      const view = `<a class="btn btn-sm btn-view" href="${esc(viewHref)}" data-contact-record-view="${esc(contact.contact_id)}" data-contact-company-id="${esc(customerId)}" data-contact-company-name="${esc(companyName)}" data-contact-name="${esc(contactDisplayName)}" data-contact-route-query="${esc(viewRouteQuery)}">View</a>`;
-      const canManage = currentUser?.role === 'admin';
-      const edit = canManage
-        ? `<a class="btn btn-sm" href="${esc(editHref)}" data-contact-edit="${esc(contact.contact_id)}" data-contact-company-id="${esc(customerId)}">Edit</a>`
+      const view = `<a class="btn btn-sm btn-view" href="${esc(viewHref)}" data-contact-record-view="${esc(contact.contact_id)}" data-contact-company-id="${esc(contactCustomerId)}" data-contact-company-name="${esc(companyName)}" data-contact-name="${esc(contactDisplayName)}" data-contact-route-query="${esc(viewRouteQuery)}">View</a>`;
+      const canEdit = ['admin', 'agent'].includes(currentUser?.role);
+      const edit = canEdit
+        ? `<a class="btn btn-sm" href="${esc(editHref)}" data-contact-edit="${esc(contact.contact_id)}" data-contact-company-id="${esc(contactCustomerId)}">Edit</a>`
         : '';
-      const toggle = canManage
+      const toggle = currentUser?.role === 'admin'
         ? activeToggleAction('contacts', contact.contact_id, contact.active !== false)
         : '';
       const actions = [view, edit, toggle].filter(Boolean).join(' ');
@@ -2533,42 +2589,54 @@
       if (resource === 'contacts' && file === 'contacts.html' && table) {
         const companies = await api('/api/customers');
         let selectedCustomerId = '';
+        let selectedCustomerIds = [];
+        const companyGroups = groupContactCompanies(companies);
         if (contactCompanyNameFromRoute) {
-          const normalizedRouteName = contactCompanyNameFromRoute.normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase();
+          const normalizedRouteName = normalizeContactCompanyName(contactCompanyNameFromRoute);
           const nameMatches = companies.filter(company =>
-            String(company.customer_name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase() === normalizedRouteName
+            normalizeContactCompanyName(company.customer_name) === normalizedRouteName
           );
-          if (nameMatches.length > 1) {
-            throw new Error(`More than one Customer company is named "${contactCompanyNameFromRoute}". Rename duplicate Customer companies before using name-based URLs.`);
-          }
           if (!nameMatches.length) throw new Error(`Customer company "${contactCompanyNameFromRoute}" was not found.`);
-          selectedCustomerId = String(nameMatches[0].customer_id);
+          const selectedGroup = companyGroups.find(group => group.normalized_name === normalizedRouteName);
+          selectedCustomerIds = (selectedGroup?.customer_ids || nameMatches.map(company => Number(company.customer_id))).map(String);
+          selectedCustomerId = String(
+            selectedGroup?.companies?.find(company => company.active !== false)?.customer_id ??
+            selectedGroup?.customer_ids?.[0] ?? nameMatches[0].customer_id
+          );
           writeContactCompanyId(selectedCustomerId);
         } else {
-          // Backward compatibility for older numeric links. Newly generated links
-          // always use the Customer name directly in the browser URL.
+          // Legacy numeric links remain supported. Resolve the ID to its full
+          // normalized company group so duplicate legacy Customer rows stay together.
           selectedCustomerId = String(
             readContactCompanyId() || params.get('customer_id') || params.get('customer') ||
             (params.get('customer_ids') || '').split(/[,;]/).map(value => value.trim()).find(Boolean) || ''
           );
-          if (selectedCustomerId) writeContactCompanyId(selectedCustomerId);
+          if (selectedCustomerId) {
+            writeContactCompanyId(selectedCustomerId);
+            const selectedGroup = allCompanyGroups.find(group =>
+              group.customer_ids.some(id => String(id) === selectedCustomerId)
+            );
+            selectedCustomerIds = (selectedGroup?.customer_ids || [Number(selectedCustomerId)]).map(String);
+          }
         }
-        const resourceUrl = contactCompanyNameFromRoute
-          ? `/api/contacts?customer_name=${encodeURIComponent(contactCompanyNameFromRoute)}`
-          : selectedCustomerId
-            ? `/api/contacts?customer_id=${encodeURIComponent(selectedCustomerId)}`
-            : '/api/contacts';
+        const selectedGroupIds = selectedCustomerIds.length
+          ? selectedCustomerIds
+          : (selectedCustomerId ? [selectedCustomerId] : []);
+        const resourceUrl = selectedCustomerId
+          ? `/api/contacts?customer_id=${encodeURIComponent(selectedCustomerId)}&customer_ids=${encodeURIComponent(selectedGroupIds.join(','))}`
+          : '/api/contacts';
         rows = await api(resourceUrl);
         loadedRows[resource] = rows;
         contactModuleState.companies = Array.isArray(companies) ? companies : [];
         contactModuleState.contacts = Array.isArray(rows) ? rows : [];
         contactModuleState.selectedCustomerId = selectedCustomerId;
+        contactModuleState.selectedCustomerIds = selectedGroupIds;
         const searchInput = document.querySelector('main .filters input');
         if (searchInput && searchInput.value !== contactModuleState.searchTerm) {
           contactModuleState.searchTerm = searchInput.value;
         }
         const result = renderContactsModule(
-          rows, companies, table, selectedCustomerId, contactModuleState.searchTerm
+          rows, companies, table, selectedCustomerId, contactModuleState.searchTerm, selectedGroupIds
         );
         if (footerLabel) footerLabel.textContent = selectedCustomerId
           ? `Showing ${result.contacts} contact${result.contacts === 1 ? '' : 's'}`
@@ -2587,6 +2655,7 @@
       if (resource === 'contacts' && table) {
         contactModuleState.contacts = [];
         contactModuleState.companies = [];
+        contactModuleState.selectedCustomerIds = [];
         const tbody = table.querySelector('tbody');
         if (tbody) tbody.innerHTML = '<tr><td class="empty-data" colspan="6">Contacts could not be loaded. Please refresh and try again.</td></tr>';
       } else if (table) renderTable(resource, [], table, file);
@@ -2957,7 +3026,8 @@
       contactModuleState.companies,
       table,
       contactModuleState.selectedCustomerId,
-      contactModuleState.searchTerm
+      contactModuleState.searchTerm,
+      contactModuleState.selectedCustomerIds
     );
     const footer = table.closest('.card')?.querySelector('.table-foot span');
     if (footer) footer.textContent = contactModuleState.selectedCustomerId
@@ -3214,6 +3284,22 @@
           toast(result.message);
           const resource = file === 'users.html' ? 'users' : (file === 'contacts.html' ? 'contacts' : 'customers');
           await refreshListKeepingViewport(resource, file === 'users.html' ? (button.closest('tr')?.dataset.gpRowId || id) : id);
+        } catch (e) { toast(e.message, 'error'); button.disabled = false; }
+      });
+      document.addEventListener('click', async ev => {
+        const button = ev.target.closest('[data-toggle-customer-group-active]'); if (!button) return;
+        const customerIds = String(button.dataset.toggleCustomerGroupActive || '').trim();
+        if (!customerIds) return;
+        const activating = button.textContent.trim().toLowerCase() === 'activate';
+        if (!activating) {
+          const confirmed = await confirmDialog('Deactivate this company group and its linked Customer accounts? They can be activated again later.', 'Deactivate company');
+          if (!confirmed) return;
+        }
+        button.disabled = true;
+        try {
+          const result = await api(`/api/customers/toggle-group-active?customer_ids=${encodeURIComponent(customerIds)}`, { method: 'POST' });
+          toast(result.message);
+          await loadList('contacts');
         } catch (e) { toast(e.message, 'error'); button.disabled = false; }
       });
       document.addEventListener('click', async ev => {
@@ -4907,8 +4993,10 @@
       const matches = (lookupData.customers || []).filter(customer =>
         String(customer.customer_name || '').normalize('NFKC').replace(/\s+/g, ' ').trim().toLocaleLowerCase() === targetName
       );
-      if (matches.length > 1) throw new Error(`More than one Customer company is named "${contactFormCompanyNameFromRoute}".`);
-      if (matches.length === 1) customerId = String(matches[0].customer_id);
+      if (matches.length) {
+        const preferred = matches.find(customer => customer.active !== false) || matches[0];
+        customerId = String(preferred.customer_id);
+      }
     }
     if (!customerId || idParam || contactRecordNameRoute) return;
     const form = getMainForm();

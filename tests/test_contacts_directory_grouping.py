@@ -4,10 +4,9 @@ from pathlib import Path
 
 import pytest
 from fastapi import HTTPException
-from sqlalchemy import select
+from test_contact_and_contract_migrations import make_request_with_cookies, make_session
 
 import main
-from test_contact_and_contract_migrations import make_session, make_request_with_cookies
 
 
 def test_contacts_directory_groups_duplicate_company_names_and_uses_numeric_count():
@@ -22,7 +21,9 @@ def test_contacts_directory_groups_duplicate_company_names_and_uses_numeric_coun
     assert "<td><strong>${linked.length}</strong></td>" in app_js
     # The directory action string intentionally contains only View and the
     # customer-level lifecycle toggle; no company Edit action is rendered.
-    company_action_block = app_js.split("companyGroups.forEach(group => {", 1)[1].split("if (!companyGroups.length)", 1)[0]
+    company_action_block = app_js.split("companyGroups.forEach(group => {", 1)[1].split(
+        "if (!companyGroups.length)", 1
+    )[0]
     assert "actionLink(companyHref, 'View'" in company_action_block
     assert "customerGroupToggleAction" in company_action_block
     assert "actionLink(companyHref, 'Edit'" not in company_action_block
@@ -137,8 +138,12 @@ def test_multi_customer_ids_only_return_contacts_for_one_same_name_company_group
 def test_customer_group_toggle_updates_all_duplicate_company_rows_and_linked_users():
     db = make_session()
     try:
-        first = main.Customer(customer_name="Zinn", email="zinn-a@example.com", active=True)
-        second = main.Customer(customer_name=" zinn ", email="zinn-b@example.com", active=True)
+        first = main.Customer(
+            customer_name="Zinn", email="zinn-a@example.com", active=True
+        )
+        second = main.Customer(
+            customer_name=" zinn ", email="zinn-b@example.com", active=True
+        )
         db.add_all([first, second])
         db.flush()
         user_one = main.User(
@@ -166,7 +171,9 @@ def test_customer_group_toggle_updates_all_duplicate_company_rows_and_linked_use
         db.add_all([user_one, user_two, admin])
         db.flush()
 
-        request = make_request_with_cookies(b"", path="/api/customers/toggle-group-active")
+        request = make_request_with_cookies(
+            b"", path="/api/customers/toggle-group-active"
+        )
         result = main.toggle_customer_group_active(
             request,
             customer_ids=f"{first.customer_id},{second.customer_id}",
@@ -224,12 +231,19 @@ def test_agents_can_update_contact_details_but_cannot_reassign_company_or_create
             main.check_resource_access("contacts", {"role": "agent"}, "create")
         assert create_denied.value.status_code == 403
 
-        request = make_request_with_cookies(b"", path=f"/api/contacts/{contact.contact_id}")
+        request = make_request_with_cookies(
+            b"", path=f"/api/contacts/{contact.contact_id}"
+        )
         request.scope["method"] = "PATCH"
         updated = main.update_resource(
             "contacts",
             str(contact.contact_id),
-            {"contact_name": "New Name", "position": "IT Manager", "phone": "09999999999", "email": "new@example.com"},
+            {
+                "contact_name": "New Name",
+                "position": "IT Manager",
+                "phone": "09999999999",
+                "email": "new@example.com",
+            },
             request,
             main.BackgroundTasks(),
             db,

@@ -5,6 +5,8 @@ exclude = [".venv", "venv", "migrations", "__pycache__"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP"]
+# Black owns line wrapping; ignore E501 for embedded JavaScript and long literals.
+ignore = ["E501"]
 
 [tool.black]
 line-length = 88
