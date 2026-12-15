@@ -567,6 +567,49 @@
     dialog.querySelector('[data-alert-ok]').focus();
     return dialog;
   }
+  function requestPasswordDialog(message, title = 'Confirm your password', submitLabel = 'Continue') {
+    return new Promise(resolve => {
+      const dialog = document.createElement('dialog');
+      dialog.className = 'gp-confirm-dialog gp-password-confirm-dialog';
+      dialog.innerHTML = `
+        <form class="gp-confirm-content" method="dialog">
+          <h2></h2><p></p>
+          <div class="field"><label for="gp-reset-2fa-password">Current password</label>
+            <input id="gp-reset-2fa-password" class="input" type="password" autocomplete="current-password" required maxlength="300">
+          </div>
+          <div class="gp-confirm-actions">
+            <button type="button" class="btn" data-password-cancel>Cancel</button>
+            <button type="submit" class="btn btn-primary"></button>
+          </div>
+        </form>`;
+      dialog.querySelector('h2').textContent = title;
+      dialog.querySelector('p').textContent = message;
+      dialog.querySelector('button[type=submit]').textContent = submitLabel;
+      const form = dialog.querySelector('form');
+      const input = dialog.querySelector('input');
+      let settled = false;
+      const finish = value => {
+        if (settled) return;
+        settled = true;
+        try { if (dialog.open) dialog.close(); } catch (_) { }
+        dialog.remove();
+        resolve(value);
+      };
+      form.addEventListener('submit', event => {
+        event.preventDefault();
+        if (!input.value) { input.focus(); return; }
+        finish(input.value);
+      });
+      dialog.querySelector('[data-password-cancel]').addEventListener('click', () => finish(null));
+      dialog.addEventListener('cancel', event => { event.preventDefault(); finish(null); });
+      dialog.addEventListener('close', () => finish(null), { once: true });
+      document.body.appendChild(dialog);
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', 'open');
+      input.focus();
+    });
+  }
+
   function confirmDialog(message, title = 'Please confirm') {
     return new Promise(resolve => {
       let dialog = document.getElementById('gp-confirm-dialog');
@@ -691,11 +734,12 @@
     const contentType = response.headers.get('content-type') || '';
     const data = contentType.includes('application/json') ? await response.json() : await response.text();
     if (!response.ok) {
-      // No self-service security-reset route is allowed. Admin resets are
-      // performed through the User Management endpoint and this branch needs
-      // no special 401 handling.
+      const requestPath = String(url).split('?', 1)[0];
+      // A 401 from self-service 2FA reset means the entered current password
+      // was incorrect; keep the signed-in tab alive so the user can retry.
+      const credentialConfirmationFailure = requestPath === '/api/auth/2fa/reset';
       if (response.status === 401 && idleGuardActive &&
-        !String(url).includes('/api/auth/logout')) {
+        !String(url).includes('/api/auth/logout') && !credentialConfirmationFailure) {
         forceSignOut();
       }
       let detail = data && typeof data === 'object'
@@ -789,6 +833,23 @@
     }
     const showError = message => { errorBox.textContent = message; errorBox.classList.add('show'); };
     const hideError = () => errorBox.classList.remove('show');
+
+    const resetNoticeUrl = new URL(location.href);
+    if (resetNoticeUrl.searchParams.get('two-factor-reset') === '1') {
+      const notice = document.createElement('div');
+      notice.className = 'gp-security-reset-notice';
+      notice.setAttribute('role', 'status');
+      notice.setAttribute('aria-live', 'polite');
+      notice.textContent = 'Your authenticator was reset successfully. Sign in with your password; Golden Pride will show a new QR code so you can enroll your authenticator again.';
+      Object.assign(notice.style, {
+        margin: '0 0 14px', padding: '12px 14px', borderRadius: '10px',
+        border: '1px solid #b9e2cf', background: '#effaf4', color: '#176b50',
+        fontSize: '13px', lineHeight: '1.5', fontWeight: '600'
+      });
+      errorBox.insertAdjacentElement('beforebegin', notice);
+      resetNoticeUrl.searchParams.delete('two-factor-reset');
+      history.replaceState({}, '', resetNoticeUrl.pathname + resetNoticeUrl.search + resetNoticeUrl.hash);
+    }
 
     const usernameInput = document.getElementById('username');
     const loginButton = form.querySelector('[type="submit"]');
@@ -1076,8 +1137,45 @@
         return;
       }
 
-
+      const resetTwoFactor = event.target.closest('[data-reset-my-2fa]');
+      if (resetTwoFactor) {
+        event.preventDefault();
+        if (resetTwoFactor.disabled || resetTwoFactor.dataset.gpResetBusy === '1') return;
+        await resetCurrentUserTwoFactor(resetTwoFactor);
+      }
     });
+  }
+
+  async function resetCurrentUserTwoFactor(button) {
+    if (!button || button.disabled || button.dataset.gpResetBusy === '1') return;
+    const confirmed = await confirmDialog(
+      'This clears your current authenticator secret, disables 2FA, revokes your active sessions, and signs you out. Your next login will show a new QR code.',
+      'Reset my two-factor authentication'
+    );
+    if (!confirmed) return;
+
+    const currentPassword = await requestPasswordDialog(
+      'Enter your current Golden Pride password to confirm this security change.',
+      'Reset my two-factor authentication',
+      'Reset 2FA'
+    );
+    if (!currentPassword) return;
+
+    button.disabled = true;
+    button.dataset.gpResetBusy = '1';
+    try {
+      await api('/api/auth/2fa/reset', {
+        method: 'POST',
+        body: JSON.stringify({ current_password: currentPassword })
+      });
+      clearSession();
+      markTabNavigationIntent();
+      location.replace('login.html?two-factor-reset=1');
+    } catch (error) {
+      toast(error.message || 'Could not reset two-factor authentication. Please try again.', 'error');
+      button.disabled = false;
+      delete button.dataset.gpResetBusy;
+    }
   }
 
   function configureRoleNavigation(role) {
@@ -1279,13 +1377,22 @@
     const actions = document.createElement('div');
     actions.className = 'gp-sidebar-actions';
 
+    const resetTwoFactor = document.createElement('button');
+    resetTwoFactor.type = 'button';
+    resetTwoFactor.className = 'logout-link gp-sidebar-action';
+    resetTwoFactor.setAttribute('data-reset-my-2fa', '');
+    resetTwoFactor.textContent = 'Reset 2FA';
+    resetTwoFactor.setAttribute('aria-label', 'Reset my two-factor authentication');
+    resetTwoFactor.disabled = false;
+    resetTwoFactor.title = 'Clear this account’s authenticator enrollment. Current password required.';
+
     const signOut = document.createElement('a');
     signOut.href = 'login.html';
     signOut.className = 'logout-link gp-sidebar-action';
     signOut.dataset.logout = '';
     signOut.textContent = 'Sign Out ↗';
 
-    actions.append(signOut);
+    actions.append(resetTwoFactor, signOut);
     identity.append(email, name, actions);
     profile.replaceChildren(avatar, identity);
     profile.dataset.gpSidebarProfileReady = '1';
@@ -1556,9 +1663,9 @@
     const sync = () => {
       const currentContract = isContractForm
         ? (lookupData.contracts || []).find(row =>
-            String(row.contract_id) === String(idParam || '') ||
-            String(row.contract_code || '').toLocaleLowerCase() === String(idParam || '').toLocaleLowerCase()
-          ) || null
+          String(row.contract_id) === String(idParam || '') ||
+          String(row.contract_code || '').toLocaleLowerCase() === String(idParam || '').toLocaleLowerCase()
+        ) || null
         : null;
       if (isContractForm && customerSelect) {
         const previouslySelectedCustomer = String(customerSelect.value || currentContract?.customer_id || '');
@@ -1958,17 +2065,23 @@
     const query = new URLSearchParams({ resource: String(resource), id: String(id) });
     return `record-detail?${query.toString()}`;
   }
+  // Activation controls are Admin-only. Keep the guards inside the shared
+  // HTML builders as well as the API so no module renderer can accidentally
+  // expose an Agent-facing toggle.
   function activeToggleAction(resource, id, active = true) {
+    if (currentUser?.role !== 'admin') return '';
     const label = active === false ? 'Activate' : 'Deactivate';
     const tone = active === false ? 'btn-activate' : 'btn-deactivate';
     return `<button type="button" class="btn btn-sm ${tone}" data-toggle-resource-active="${esc(resource)}" data-toggle-id="${esc(id)}">${label}</button>`;
   }
   function customerToggleAction(id, active = true) {
+    if (currentUser?.role !== 'admin') return '';
     const label = active === false ? 'Activate' : 'Deactivate';
     const tone = active === false ? 'btn-activate' : 'btn-deactivate';
     return `<button type="button" class="btn btn-sm ${tone}" data-toggle-customer-active="${esc(id)}">${label}</button>`;
   }
   function userToggleAction(kind, id, active = true) {
+    if (currentUser?.role !== 'admin') return '';
     const label = active === false ? 'Activate' : 'Deactivate';
     const tone = active === false ? 'btn-activate' : 'btn-deactivate';
     const attr = kind === 'admin' ? 'data-toggle-admin-active' : kind === 'agent' ? 'data-toggle-agent-active' : 'data-toggle-customer-active';
@@ -1977,24 +2090,21 @@
   function rowActions(resource, id, editHref, viewHref = null, viewLabel = 'View', active = true, row = null) {
     const detailHref = viewHref || recordDetailHref(resource, id, row);
     const view = actionLink(detailHref, viewLabel, 'btn btn-sm btn-view');
-    if (currentUser.role === 'admin' || currentUser.role === 'agent') {
-      const adminCanToggle = !['tickets', 'users', 'customers', 'audit-logs', 'role-permissions'].includes(resource);
-      const agentCanToggle = ['contacts', 'projects', 'contracts', 'plans', 'services', 'assets'].includes(resource);
-      const canToggle = currentUser.role === 'admin' ? adminCanToggle : agentCanToggle;
-      let resolvedEditHref = editHref;
-      if (resource === 'contacts' && row) {
-        const customerId = String(row.customer_id ?? row.company_id ?? '');
-        const companyName = String(
-          row.customer_name ||
-          contactModuleState.companies?.find(company => String(company.customer_id) === customerId)?.customer_name ||
-          ''
-        );
-        const contactName = String(row.fullname || row.contact_name || row.name || '');
-        resolvedEditHref = companyName && contactName ? contactEditUrl(companyName, contactName) : null;
-      }
-      return `${view} ${currentUser.role === 'admin' && resolvedEditHref ? actionLink(resolvedEditHref, 'Edit') : ''} ${canToggle ? activeToggleAction(resource, id, active) : ''}`;
+    // Agents have strictly read-only register actions: View only.
+    if (currentUser?.role !== 'admin') return view;
+    const adminCanToggle = !['tickets', 'users', 'customers', 'audit-logs', 'role-permissions'].includes(resource);
+    let resolvedEditHref = editHref;
+    if (resource === 'contacts' && row) {
+      const customerId = String(row.customer_id ?? row.company_id ?? '');
+      const companyName = String(
+        row.customer_name ||
+        contactModuleState.companies?.find(company => String(company.customer_id) === customerId)?.customer_name ||
+        ''
+      );
+      const contactName = String(row.fullname || row.contact_name || row.name || '');
+      resolvedEditHref = companyName && contactName ? contactEditUrl(companyName, contactName) : null;
     }
-    return view;
+    return `${view} ${resolvedEditHref ? actionLink(resolvedEditHref, 'Edit') : ''} ${adminCanToggle ? activeToggleAction(resource, id, active) : ''}`;
   }
   function ticketHref(row) { const target = currentUser.role === 'customer' ? 'user-ticket-detail' : 'ticket-detail'; const ticketRef = row.ticket_code || `TKT-${row.ticket_id}`; return `${target}?${encodeURIComponent(ticketRef)}`; }
   function publicRecordHref(page, publicValue, legacyId) {
@@ -2105,7 +2215,10 @@
       if (h.includes('request type')) return esc(row.request_type_name || '—');
       if (h.includes('support team')) return esc(row.team_name || '—');
       if (h.includes('action')) {
-        const securityActions = currentUser?.role === 'admin' ? ` <button type="button" class="btn btn-sm" data-reset-2fa="${esc(row.user_id)}">Reset 2FA</button>` : '';
+        if (currentUser?.role !== 'admin') {
+          return rowActions('users', row.user_id, null, null, 'View', row.active, row);
+        }
+        const securityActions = ` <button type="button" class="btn btn-sm" data-reset-2fa="${esc(row.user_id)}">Reset 2FA</button>`;
         const accountActions = row.role === 'admin'
           ? (Number(row.user_id) === Number(currentUser?.user_id) ? '<button type="button" class="btn btn-sm" disabled title="You cannot deactivate your own Admin account">Current account</button>' : userToggleAction('admin', row.user_id, row.active))
           : row.role === 'customer'
@@ -2387,7 +2500,7 @@
       const viewRouteQuery = contactPairQuery(companyName, contactDisplayName);
       const editHref = contactEditUrl(companyName, contactDisplayName);
       const view = `<a class="btn btn-sm btn-view" href="${esc(viewHref)}" data-contact-record-view="${esc(contact.contact_id)}" data-contact-company-id="${esc(customerId)}" data-contact-company-name="${esc(companyName)}" data-contact-name="${esc(contactDisplayName)}" data-contact-route-query="${esc(viewRouteQuery)}">View</a>`;
-      const canManage = ['admin', 'agent'].includes(currentUser?.role);
+      const canManage = currentUser?.role === 'admin';
       const edit = canManage
         ? `<a class="btn btn-sm" href="${esc(editHref)}" data-contact-edit="${esc(contact.contact_id)}" data-contact-company-id="${esc(customerId)}">Edit</a>`
         : '';
@@ -2765,7 +2878,7 @@
   }
   function filterSpecs(resource) {
     const specs = {
-      tickets: [['Ticket View', 'ticket_view'], ['Customer', 'customer_name'], ['Project', 'project_name'], ['Contract', 'contract_filter'], ['Status', 'status'], ['Priority', 'priority'], ['Request Type', 'service_name'], ['Support Team', 'team_name']],
+      tickets: [['Ticket View', 'ticket_view'], ['Customer', 'customer_name'], ['Project', 'project_name'], ['Contract', 'contract_filter'], ['Status', 'status'], ['Request Type', 'service_name'], ['Support Team', 'team_name']],
       customers: [['Account Status', 'customer_active']],
       projects: [['Project Status', 'status'], ['Customer', 'customer_name']],
       contacts: [['Customer', 'customer_name'], ['Contact Type', 'type']],
@@ -2816,6 +2929,14 @@
         const actualValues = Array.isArray(rawActual)
           ? rawActual.map(filterText)
           : (key === 'service_names' ? String(rawActual ?? '').split(',').map(filterText) : [filterText(rawActual)]);
+
+        if (key === 'working_days') {
+          const normalized = actualValues.map(v => v.replace(/[\s\-–—]+/g, '').toLowerCase());
+          if (expected === 'weekday' && normalized.some(v => ['weekday', 'mondayfriday', 'monfri'].includes(v))) continue;
+          if (expected === 'weekend' && normalized.some(v => ['weekend', 'saturdaysunday', 'satsun'].includes(v))) continue;
+        }
+
+
         if (!actualValues.includes(expected)) return false;
       }
       if (from || to) {
@@ -2827,6 +2948,7 @@
       return true;
     });
   }
+
   function applyContactsSearch() {
     const table = chooseTable('contacts');
     if (!table) return;
@@ -2899,7 +3021,28 @@
       else if (type === 'date') { control = document.createElement('input'); control.type = 'date'; control.className = 'input'; }
       else {
         control = document.createElement('select'); control.className = 'select'; const blank = document.createElement('option'); blank.value = ''; blank.textContent = `All ${label.toLowerCase()}`; control.appendChild(blank);
-        const rawValues = key === 'ticket_view' ? ['My Tickets', 'Unassigned', 'SLA at Risk'] : key === 'service_names' ? rows.flatMap(r => String(r.service_names || '').split(',').map(v => v.trim()).filter(Boolean)) : rows.map(r => String(filterValue(r, key, resource) ?? '').trim()).filter(Boolean);
+        const rawValues = key === 'ticket_view'
+          ? ['My Tickets', 'Unassigned', 'SLA at Risk']
+          : key === 'working_days'
+            ? [
+              'Monday-Saturday',
+              'Monday-Sunday',
+              'Weekday',
+              'Weekend',
+
+              ...rows.map(r => {
+                const val = String(filterValue(r, key, resource) ?? '').trim();
+                const lower = val.toLowerCase();
+                if (lower === 'monday-friday' || lower === 'mon-fri') return 'Weekday';
+                if (lower === 'saturday-sunday' || lower === 'sat-sun') return 'Weekend';
+                return val;
+              }).filter(Boolean)
+            ]
+            : key === 'service_names'
+              ? rows.flatMap(r => String(r.service_names || '').split(',').map(v => v.trim()).filter(Boolean))
+              : rows.map(r => String(filterValue(r, key, resource) ?? '').trim()).filter(Boolean);
+
+
         const values = [...new Set(rawValues)].sort((a, b) => a.localeCompare(b));
         values.forEach(value => { const option = document.createElement('option'); option.value = value; option.textContent = value; control.appendChild(option); });
       }
@@ -3268,7 +3411,7 @@
         if (file === 'add-customer.html' && !shouldUpdate) {
           const nextUrl = new URL('customers.html', location.href);
           nextUrl.searchParams.set('customer_created', '1');
-          
+
           location.href = nextUrl.href;
         } else {
           toast(shouldUpdate ? 'Record updated successfully.' : 'Record created successfully.');
@@ -3674,7 +3817,7 @@
       ];
       const detailSubtitle = main?.querySelector('[data-project-subtitle]');
       if (detailSubtitle && currentUser?.role === 'customer') detailSubtitle.textContent = 'Project information';
-      host.innerHTML = `<div class="form-grid">${details.map(([label,value]) => `<div class="field"><label>${esc(label)}</label><strong>${esc(value || '—')}</strong></div>`).join('')}<div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(project.description || 'No description provided.')}</div></div></div>`;
+      host.innerHTML = `<div class="form-grid">${details.map(([label, value]) => `<div class="field"><label>${esc(label)}</label><strong>${esc(value || '—')}</strong></div>`).join('')}<div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(project.description || 'No description provided.')}</div></div></div>`;
       const edit = main?.querySelector('[data-project-edit]');
       if (edit) { if (currentUser?.role === 'admin' && project.project_code) edit.href = `add-project?${encodePublicQueryValue(project.project_code)}`; else if (currentUser?.role !== 'admin') edit.remove(); }
     } catch (error) {

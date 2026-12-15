@@ -626,6 +626,10 @@ class TwoFactorVerifyBody(BaseModel):
     code: str = Field(pattern=r"^\d{6}$")
 
 
+class TwoFactorResetBody(BaseModel):
+    current_password: str = Field(min_length=1, max_length=300)
+
+
 class ReplyBody(BaseModel):
     body: str = Field(min_length=1, max_length=10000)
     is_internal: bool = False
@@ -1060,10 +1064,11 @@ def _recover_auth_sessions_after_upgrade_once(db: Session) -> bool:
 
 
 def _reset_user_two_factor_enrollment(db: Session, user: User) -> None:
-    """Clear 2FA only for a User row locked by the Admin reset endpoint.
+    """Clear 2FA for a locked User row after an explicit reset action.
 
-    The caller acquires the row lock before invoking this helper. Login and OTP
-    verification must never reset an enrollment as an automatic recovery action.
+    This helper is used by password-confirmed self-service resets and by the
+    Admin User Management reset action. Login and OTP verification must never
+    reset an enrollment as an automatic recovery action.
     """
     user.two_factor_secret_enc = None
     user.two_factor_enabled = False
@@ -1159,6 +1164,7 @@ def get_actor(request: Request, db: Session = DB_SESSION_DEPENDENCY) -> dict[str
         "/api/auth/change-password",
         "/api/auth/activity",
         "/api/auth/logout",
+        "/api/auth/2fa/reset",
     }:
         raise HTTPException(
             status_code=403,
@@ -3293,15 +3299,55 @@ def admin_reset_password(
 
 @app.post("/api/auth/2fa/reset")
 def self_reset_two_factor(
+    payload: TwoFactorResetBody,
+    request: Request,
+    db: Session = DB_SESSION_DEPENDENCY,
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, str]:
-    """Retain the old route for compatibility, but never reset enrollment here."""
-    message = (
-        "Use User Management to reset another account's 2FA."
-        if actor.get("role") == "admin"
-        else "Only an Admin can reset 2FA from User Management."
+    """Allow any signed-in role to reset its own authenticator after password confirmation."""
+    user = db.scalar(
+        select(User).where(User.user_id == int(actor["user_id"])).with_for_update()
     )
-    raise HTTPException(status_code=403, detail=message)
+    if user is None or not user.active:
+        raise HTTPException(status_code=404, detail="User not found.")
+    if not verify_password(payload.current_password, user.password_hash):
+        raise HTTPException(
+            status_code=401, detail="Your current password is incorrect."
+        )
+
+    previous_2fa_state = {
+        "two_factor_enabled": bool(user.two_factor_enabled),
+        "two_factor_verified": bool(user.two_factor_verified),
+    }
+    _reset_user_two_factor_enrollment(db, user)
+    log_action(
+        db,
+        actor,
+        "TWO_FACTOR_RESET",
+        "Authentication",
+        f"User reset their own authenticator enrollment for {user.email}; "
+        "all active sessions and pending 2FA challenges were invalidated",
+        request=request,
+        entity_id=user.user_id,
+        entity_label=user.email,
+        changes={
+            "two_factor_enabled": {
+                "from": previous_2fa_state["two_factor_enabled"],
+                "to": False,
+            },
+            "two_factor_verified": {
+                "from": previous_2fa_state["two_factor_verified"],
+                "to": False,
+            },
+        },
+    )
+    db.commit()
+    return {
+        "message": (
+            "Your authenticator enrollment was reset. You have been signed out; "
+            "sign in again to scan a new QR code."
+        )
+    }
 
 @app.post("/api/users/{user_id}/reset-2fa")
 def admin_reset_two_factor(
@@ -5800,8 +5846,9 @@ def check_resource_access(resource: str, actor: dict[str, Any], operation: str) 
                     "tools."
                 ),
             )
-        if resource == "contacts" and operation in {"read", "update"}:
-            # Agents may maintain existing company contacts, but cannot create or delete them.
+        if resource == "contacts" and operation == "read":
+            # Contact records are read-only for Agents. Only Admins can create,
+            # edit, activate or deactivate company contacts.
             return
         if resource in {
             "customers",
@@ -8070,6 +8117,25 @@ def update_resource(
     if resource not in RESOURCE_MODELS:
         raise HTTPException(status_code=404, detail="Unknown API resource.")
     check_resource_access(resource, actor, "update")
+    # Record activation is an Admin-only operation. Agents may update explicitly
+    # permitted ticket workflow fields, but cannot activate/deactivate records
+    # by bypassing the toggle button and sending PUT/PATCH payloads directly.
+    if str(actor.get("role") or "").casefold() == "agent":
+        activation_fields = {"active", "is_active", "customer_active"}
+        requested_activation_fields = activation_fields.intersection(
+            str(key).strip().casefold() for key in payload
+        )
+        status_value = str(payload.get("status") or "").strip().casefold()
+        status_activation_values = {
+            "active", "deactivated", "inactive", "enabled", "disabled"
+        }
+        if requested_activation_fields or (
+            resource != "tickets" and status_value in status_activation_values
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Only Admin users can activate or deactivate records.",
+            )
     if resource == "contacts":
         payload = normalize_contact_payload(payload)
         if actor.get("role") == "agent":
@@ -8578,9 +8644,13 @@ def toggle_resource_active(
     db: Session = DB_SESSION_DEPENDENCY,
     actor: dict[str, Any] = CURRENT_ACTOR_DEPENDENCY,
 ) -> dict[str, Any]:
-    """Activate/deactivate a record without deleting its history or relationships."""
-    role = actor.get("role")
-    admin_supported = {
+    """Activate/deactivate a record without deleting its history or relationships.
+
+    Activation is an Admin-only permission. This guard runs before resource
+    validation and record lookup so every Agent toggle request receives 403.
+    """
+    admin_only(actor)
+    allowed_resources = {
         "contacts",
         "projects",
         "plans",
@@ -8589,13 +8659,6 @@ def toggle_resource_active(
         "contracts",
         "assets",
     }
-    agent_supported = {"contacts", "projects", "plans", "services", "contracts", "assets"}
-    if role == "admin":
-        allowed_resources = admin_supported
-    elif role == "agent":
-        allowed_resources = agent_supported
-    else:
-        raise HTTPException(status_code=403, detail="Only Admin and Agent users can change record activation.")
     if resource not in allowed_resources:
         raise HTTPException(
             status_code=404,

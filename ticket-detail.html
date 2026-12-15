@@ -5,7 +5,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Ticket details | Golden Pride</title>
-  <link rel="stylesheet" href="css/style.css?v=20261214-user-sla-contract-2">
+  <link rel="stylesheet" href="css/style.css?v=20261211-contacts-actions-fouc-2">
   <script>
     (function () {
       try {
@@ -13,7 +13,7 @@
         if (role === 'admin' || role === 'agent' || role === 'customer') {
           document.documentElement.classList.add('gp-role-' + role);
         }
-      } catch (_) {}
+      } catch (_) { }
     })();
   </script>
 </head>
@@ -47,7 +47,7 @@
           <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
           <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
           <div class="gp-sidebar-actions">
-            
+
             <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
             <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
           </div>
@@ -70,7 +70,7 @@
           if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
           if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
           profile.classList.add('gp-profile-cached');
-        } catch (_) {}
+        } catch (_) { }
       })();
     </script>
 
@@ -158,8 +158,7 @@
                     <option>Ko Min</option>
                     <option>Unassigned</option>
                   </select></div>
-                <div class="field "><label>Due date</label><input class="input" type="date" placeholder=""
-                    value="2026-10-20"></div>
+                <div class="field "></div>
                 <div style="margin-top:14px"><button class="btn btn-primary" type="submit">Update properties</button>
                 </div>
               </form>
@@ -169,12 +168,10 @@
             <div class="card-head">
               <h2>SLA overview</h2>
             </div>
-            <div class="card-body item-list" data-ticket-sla-overview>
-              <div class="item"><span>First Response Target</span><strong>Loading…</strong></div>
-              <div class="item"><span>Resolution Target</span><strong>Loading…</strong></div>
-              <div class="item"><span>Applied Support Plan</span><strong>No SLA Plan Assigned</strong></div>
-              <div class="item"><span>Configured Response SLA</span><strong>—</strong></div>
-              <div class="item"><span>Configured Resolution SLA</span><strong>—</strong></div>
+            <div class="card-body item-list">
+              <div class="item"><span>First response</span><span class="badge closed">Met · 12 min</span></div>
+              <div class="item"><span>Resolution target</span><span class="badge closed">Met · 1h 25m</span></div>
+              <div class="item"><span>Support plan</span><strong>Standard</strong></div>
             </div>
           </section>
         </div>
@@ -182,7 +179,7 @@
 
     </main>
   </div>
-  <script src="js/app.js?v=20261214-user-sla-contract-2" defer></script>
+  <script src="js/app.js?v=20261215-agent-activation-admin-only-1" defer></script>
 </body>
 
 </html>
