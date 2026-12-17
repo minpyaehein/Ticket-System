@@ -2,9 +2,9 @@ from datetime import datetime, timedelta
 
 import pytest
 from fastapi import HTTPException
+from test_contact_and_contract_migrations import make_request_with_cookies, make_session
 
 import main
-from test_contact_and_contract_migrations import make_request_with_cookies, make_session
 
 
 def _ticket(db, customer, **kwargs):
