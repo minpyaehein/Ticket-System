@@ -295,7 +295,7 @@
   const customerEntityConfig = { resource: 'customers', redirect: 'customers.html', map: { 'company name': 'customer_name', 'initial contact name': 'contact_name', 'general email': 'email', 'phone': 'phone', 'address': 'address' } };
   const customerEditConfig = customerEntityConfig;
   const formConfig = {
-    'add-asset.html': { resource: 'assets', redirect: 'assets.html', map: { 'customer': 'customer_id', 'project': 'project_id', 'service catalog': 'service_codes', 'asset tag': 'asset_tag', 'asset name': 'asset_name', 'type': 'type', 'asset status': 'status', 'vendor': 'vendor', 'model': 'model', 'serial number': 'serial_no', 'ip address': 'ip_address', 'note': 'note' } },
+    'add-asset.html': { resource: 'assets', redirect: 'assets.html', map: { 'customer': 'customer_id', 'project': 'project_id', 'service catalog': 'service_codes', 'supported service / request types': 'service_codes', 'asset tag': 'asset_tag', 'asset name': 'asset_name', 'type': 'type', 'asset status': 'status', 'vendor': 'vendor', 'model': 'model', 'serial number': 'serial_no', 'ip address': 'ip_address', 'note': 'note' } },
     'add-contact.html': { resource: 'contacts', redirect: 'contacts.html', map: { 'customer / company': 'customer_id', 'contact no': 'contact_code', 'contact name': 'fullname', 'department': 'department', 'position': 'job_title', 'email': 'email', 'phone': 'phone', 'contact type': 'type', 'notes': 'note' } },
     'add-contract.html': { resource: 'contracts', redirect: 'contracts.html', map: { 'customer': 'customer_id', 'project': 'project_id', 'contract no': 'contract_code', 'contract name': 'contract_name', 'support plan': 'plan_id', 'start date': 'start_date', 'end date': 'end_date', 'scope / covered service': 'scope' } },
     'add-user.html': { resource: 'users', redirect: 'users.html', map: { 'full name': 'fullname', 'email': 'email', 'password': 'password', 'role': 'role', 'customer company': 'customer_id', 'support team': 'team_ids', 'request type': 'request_type_code', 'notes': 'notes' } },
@@ -305,7 +305,7 @@
     'add-support-plan.html': { resource: 'plans', redirect: 'support-plans.html', map: { 'plan code': 'plan_code', 'plan type': 'plan_type', 'new plan type': 'custom_plan_type', 'plan name': 'plan_name', 'response sla': 'response_sla', 'resolution sla': 'resolution_sla', 'response warning %': 'response_warning', 'response critical %': 'response_critical', 'resolution warning %': 'resolution_warning', 'resolution critical %': 'resolution_critical', 'sla calendar mode': 'sla_mode', 'time zone': 'time_zone', 'business start': 'business_start_hour', 'business end': 'business_end_hour', 'working days': 'working_days', 'escalation level': 'escalation_level', 'remote support': 'remote_support', 'onsite support': 'onsite_support', 'description': 'description' } },
     'add-team.html': { resource: 'teams', redirect: 'teams.html', map: { 'team code': 'team_code', 'team name': 'team_name', 'team members': 'member', 'service catalog': 'service_codes', 'description': 'description' } },
     'add-ticket.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'customer': 'customer_id', 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'request type': 'service_code', 'support team (optional)': 'team_id', 'subject': 'subject', 'description': 'description', 'status': 'status', 'priority': 'priority', 'asset (optional)': 'asset_id', 'assigned': 'assigned', 'created': 'date', 'due date': 'due_date', 'file and photo upload': 'attachment_reference' } },
-    'user-create-ticket.html': { resource: 'tickets', redirect: 'my-tickets.html', map: { 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'service / request type (optional)': 'service_code', 'request category': 'type', 'subject': 'subject', 'description': 'description', 'priority': 'priority', 'related asset (optional)': 'asset_id', 'file and photo upload': 'attachment_reference' } },
+    'user-create-ticket.html': { resource: 'tickets', redirect: 'my-tickets.html', map: { 'project (optional)': 'project_id', 'contact (optional)': 'contact_id', 'contract (optional)': 'contract_id', 'support plan (optional)': 'plan_id', 'service / request type': 'service_code', 'service / request type (optional)': 'service_code', 'request category': 'type', 'subject': 'subject', 'description': 'description', 'priority': 'priority', 'related asset (optional)': 'asset_id', 'file and photo upload': 'attachment_reference' } },
     'ticket-detail.html': { resource: 'tickets', redirect: 'tickets.html', map: { 'status': 'status', 'priority': 'priority', 'assigned to': 'assigned', 'due date': 'due_date' }, alwaysUpdate: true },
   };
   function installPasswordVisibilityToggles() {
@@ -1098,6 +1098,12 @@
       markTabNavigationIntent();
       location.replace(`${homeByRole[role]}?denied=${encodeURIComponent(page)}`); return false;
     }
+    if (role === 'admin' && page === 'add-ticket.html' && idParam) {
+      // Admins may create Tickets, but editing an existing Ticket is disabled.
+      markTabNavigationIntent();
+      location.replace(`ticket-detail?${encodeURIComponent(ticketLookupParam || idParam)}`);
+      return false;
+    }
     document.documentElement.classList.remove('gp-role-admin', 'gp-role-agent', 'gp-role-customer');
     document.documentElement.classList.add(`gp-role-${role}`);
     configureRoleNavigation(role);
@@ -1499,10 +1505,16 @@
       else if (label === 'asset' || label === 'asset (optional)' || label === 'related asset' || label === 'related asset (optional)') optionRows(select, lookupData.assets, 'asset_id', r => `${r.asset_tag} · ${r.asset_name}`, label.startsWith('related') ? 'No asset linked' : 'No asset linked');
       else if (label === 'mapped team') optionRows(select, lookupData.teams, 'team_name', r => r.team_name, 'Select team');
       else if (label === 'support team' || label === 'support team (optional)') optionRows(select, lookupData.teams, 'team_id', r => r.team_name, 'Select team');
-      else if (label === 'service catalog') optionRows(select, lookupData.services, 'code_id', r => r.name, 'Select service');
+      else if (['service catalog', 'supported service / request types'].includes(label)) optionRows(select, lookupData.services, 'code_id', r => r.name, 'Select supported request types');
       else if (label === 'contact' || label === 'contact (optional)') optionRows(select, lookupData.contacts, 'contact_id', r => `${r.fullname}${r.customer_name ? ' · ' + r.customer_name : ''}`, 'Select contact');
       else if (label === 'team members') optionRows(select, (lookupData.users || []).filter(u => u.role === 'agent'), 'fullname', r => r.fullname, 'Select team members');
-      else if (label === 'service' || label === 'service / request type' || label === 'service / request type (optional)') optionRows(select, lookupData.services, 'code_id', r => r.name, 'Select service');
+      else if (label === 'service' || label === 'service / request type' || label === 'service / request type (optional)') {
+        optionRows(select, lookupData.services, 'code_id', r => r.name, 'Select service / request type');
+        if (['add-ticket.html', 'user-create-ticket.html'].includes(file)) {
+          select.required = true;
+          select.setAttribute('aria-required', 'true');
+        }
+      }
       else if (label === 'request type' && file === 'add-ticket.html') { optionRows(select, lookupData.services, 'code_id', r => r.name, 'Select request type'); select.required = true; }
       else if (label === 'request type' && file === 'add-user.html') {
         // Agent Request Type must be selected from the existing Service Catalog only.
@@ -1549,23 +1561,48 @@
     const form = getMainForm(); if (!form) return;
     const today = yangonTodayString();
     const getField = (name) => [...form.querySelectorAll('.field')].find(f => labelForField(f) === name)?.querySelector('input[type="date"]');
+    const originalDate = input => String(input?.dataset.originalValue || '').slice(0, 10);
     const created = getField('created');
     if (file === 'add-ticket.html' && created) { if (!idParam) created.value = today; created.disabled = true; if (!idParam) { created.min = today; created.max = today; } }
     const start = getField('start date');
     const end = getField('end date');
     const due = getField('due date');
-    // Date rules are strict on both create and edit forms: no past dates.
-    if (start) { start.min = today; if (!start.value) start.value = today; }
-    if (due) { due.min = today; }
+
+    // On edit, an existing historical date is valid when it is left unchanged.
+    // New records and changed dates still follow the no-past-date rule.
+    if (start) {
+      const savedStart = originalDate(start);
+      start.min = idParam && savedStart ? savedStart : today;
+      if (!start.value) start.value = today;
+    }
+    if (due) {
+      const savedDue = originalDate(due);
+      due.min = idParam && savedDue ? savedDue : today;
+    }
+
     const syncEnd = () => {
       if (!end) return;
+      const savedStart = originalDate(start);
+      const savedEnd = originalDate(end);
+      const unchangedExistingPair = Boolean(
+        idParam && start && savedStart && savedEnd &&
+        start.value === savedStart && end.value === savedEnd
+      );
       const minimum = start?.value ? addDaysIso(start.value, 1) : addDaysIso(today, 1);
-      end.min = minimum;
-      if (end.value && end.value < minimum) end.setCustomValidity('End Date must be later than Start Date and cannot be in the past.');
-      else end.setCustomValidity('');
+      // Preserve a legacy end date only while both dates remain untouched.
+      end.min = unchangedExistingPair ? savedEnd : minimum;
+      if (end.value && end.value < end.min) {
+        end.setCustomValidity('End Date must be later than Start Date and cannot be in the past.');
+      } else {
+        end.setCustomValidity('');
+      }
     };
-    start?.addEventListener('input', syncEnd);
-    start?.addEventListener('change', syncEnd); syncEnd();
+    if (start && start.dataset.gpEndDateSyncInstalled !== '1') {
+      start.addEventListener('input', syncEnd);
+      start.addEventListener('change', syncEnd);
+      start.dataset.gpEndDateSyncInstalled = '1';
+    }
+    syncEnd();
   }
   function setupPhoneEmailValidation() {
     const form = getMainForm(); if (!form) return;
@@ -1600,7 +1637,11 @@
     if (payload.phone) { const value = String(payload.phone).trim(); const digits = value.startsWith('+') ? value.slice(1) : value; if (!/^\+?[0-9]{1,15}$/.test(value) || digits.length > 15) throw new Error('Phone number must contain up to 15 digits. Do not use hyphens or spaces.'); }
     if (page === 'add-ticket.html') {
       payload.date = today;
-      if (payload.due_date && payload.due_date < today) throw new Error(`Due Date cannot be earlier than today (${today}).`);
+      const dueDateField = [...getMainForm().querySelectorAll('.field')].find(field => labelForField(field) === 'due date');
+      const dueDateOriginal = String(dueDateField?.querySelector('input[type="date"]')?.dataset.originalValue || '').slice(0, 10);
+      if (payload.due_date && payload.due_date < today && (!idParam || payload.due_date !== dueDateOriginal)) {
+        throw new Error(`Due Date cannot be earlier than today (${today}).`);
+      }
       if (!payload.type) payload.type = 'Incident';
       validateTicketSetupBeforeSave(page, payload);
     }
@@ -1631,9 +1672,9 @@
       const endOriginal = fields.find(f => labelForField(f) === 'end date')?.querySelector('input')?.dataset.originalValue;
       if (!start) throw new Error('Select a Start Date.');
       if (!end) throw new Error('Select an End Date.');
-      if (start < today) throw new Error(`Start Date cannot be earlier than today (${today}).`);
-      if (end < today) throw new Error(`End Date cannot be earlier than today (${today}).`);
-      if (end <= start) throw new Error('End Date must be later than Start Date. Same-day dates are not allowed.');
+      if (start < today && (!idParam || start !== startOriginal)) throw new Error(`Start Date cannot be earlier than today (${today}).`);
+      if (end < today && (!idParam || end !== endOriginal)) throw new Error(`End Date cannot be earlier than today (${today}).`);
+      if (end <= start && (!idParam || start !== startOriginal || end !== endOriginal)) throw new Error('End Date must be later than Start Date. Same-day dates are not allowed.');
     }
     if (page === 'add-user.html') {
       const role = String(payload.role || 'customer').toLowerCase();
@@ -1658,6 +1699,16 @@
     const serviceSelect = selectOf('service', 'service / request type', 'service / request type (optional)', 'request type');
     const teamSelect = selectOf('support team', 'support team (optional)');
     const assignedSelect = selectOf('assigned', 'assigned to');
+    if (isTicketForm && assetSelect) {
+      const assetField = assetSelect.closest('.field');
+      if (assetField && !assetField.querySelector('[data-asset-request-type-hint]')) {
+        const hint = document.createElement('small');
+        hint.className = 'field-hint';
+        hint.dataset.assetRequestTypeHint = '';
+        hint.textContent = 'Only assets linked to the selected Project and Service / Request Type are shown. Admins configure supported request types in Asset details.';
+        assetField.appendChild(hint);
+      }
+    }
     const getCustomerId = () => customerSelect?.value || (currentUser?.role === 'customer' ? (lookupData.customers || [])[0]?.customer_id : '');
     const selectedService = () => {
       const value = String(serviceSelect?.value || '');
@@ -1733,8 +1784,21 @@
       }
       if (assetSelect) {
         const old = assetSelect.value;
-        const rows = (lookupData.assets || []).filter(r => customerId && String(r.customer_id) === customerId && (!projectId || !r.project_id || String(r.project_id) === projectId));
-        optionRows(assetSelect, rows, 'asset_id', r => `${r.asset_tag} · ${r.asset_name}`, 'No matching customer asset');
+        const serviceCode = String(selectedService()?.code_id || '');
+        const canFilterAssets = Boolean(customerId && projectId && serviceCode);
+        const rows = canFilterAssets
+          ? (lookupData.assets || []).filter(asset => {
+              const sameCustomer = !asset.customer_id || String(asset.customer_id) === customerId;
+              const sameProject = String(asset.project_id || '') === projectId;
+              const supportedCodes = Array.isArray(asset.service_code_ids) ? asset.service_code_ids.map(String) : [];
+              return sameCustomer && sameProject && supportedCodes.includes(serviceCode);
+            })
+          : [];
+        const placeholder = canFilterAssets
+          ? 'No assets linked to this Project and Request Type'
+          : 'Choose a Project and Request Type first';
+        optionRows(assetSelect, rows, 'asset_id', r => `${r.asset_tag} · ${r.asset_name}`, placeholder);
+        assetSelect.disabled = !canFilterAssets;
         if (old && [...assetSelect.options].some(o => o.value === old)) assetSelect.value = old;
       }
       if (teamSelect) {
@@ -1957,7 +2021,8 @@
       checks.forEach(check => { check.checked = values.has(String(check.value)); });
       return;
     }
-    const input = field.querySelector('input,textarea'); if (input) input.value = value;
+    const input = field.querySelector('input:not([type="file"]),textarea');
+    if (input) input.value = value;
   }
   async function fillEditForm(cfg) {
     const contactNameEditRoute = file === 'add-contact.html' ? contactFormNameRoute : null;
@@ -1972,7 +2037,12 @@
       writeContactCompanyId(row.customer_id);
       writeContactContext(contactFormStorageKey, { contactId: resolvedContactFormRecordId, customerId: String(row.customer_id || '') });
     }
-    if (file === 'add-ticket.html') form.dataset.gpExistingAttachmentReference = String(row.attachment_reference || '');
+    if (file === 'add-ticket.html') {
+      form.dataset.gpExistingAttachmentReference = String(row.attachment_reference || '');
+      form.dataset.gpExistingAttachmentPhotoCount = String(
+        Number(row.photo_attachment_count || countTicketPhotoReferences(row.attachment_reference))
+      );
+    }
     form.querySelectorAll('.field').forEach(field => {
       const label = labelForField(field), key = cfg.map[label];
       if (customerEditMode) {
@@ -2000,7 +2070,7 @@
         }
       }
       if (file === 'add-user.html' && label === 'support teams') value = row.team_ids || (row.team_id ? [row.team_id] : []);
-      if ((file === 'add-team.html' || file === 'add-asset.html') && label === 'service catalog') value = row.service_code_ids || (row.code_id ? [row.code_id] : []);
+      if ((file === 'add-team.html' && label === 'service catalog') || (file === 'add-asset.html' && ['service catalog', 'supported service / request types'].includes(label))) value = row.service_code_ids || (row.code_id ? [row.code_id] : []);
       if (file === 'add-team.html' && label === 'team members') value = row.member || '';
       setField(field, value, file, label);
       if (['add-service.html', 'add-request-type.html'].includes(file) && label === 'mapped team' && row.mapped_team) {
@@ -2125,7 +2195,7 @@
   }
   function cellFor(resource, row, header, page) {
     const h = header.toLowerCase().replace(/\s+/g, ' ').trim();
-    if (h === 'status') {
+    if (h === 'status' && resource !== 'tickets') {
       if (currentUser?.role === 'customer') {
         const statusValue = String(row.status ?? (row.active === false ? 'Deactivated' : row.active === true ? 'Active' : '')).trim();
         if (/^(active|deactivated|inactive|active customer)$/i.test(statusValue)) return '';
@@ -2145,9 +2215,9 @@
       if (h.includes('priority')) return badge(row.priority);
       if (h.includes('asset')) return esc(row.asset_tag || '—');
       if (h.includes('support team')) return esc(row.team_name || '—');
-      if (h.includes('assigned')) return esc(row.assigned || (currentUser?.role === 'customer' ? 'Service Desk' : 'Unassigned'));
+      if (h.includes('assigned') || h.includes('ownership')) return esc(row.assigned || (currentUser?.role === 'customer' ? 'Service Desk' : 'Unassigned'));
       if (h.includes('created') || h.includes('last updated') || h.includes('updated')) return fmtDate(h.includes('updated') && !h.includes('created') ? row.updated_at : row.date);
-      if (h === 'action' || h === 'actions') return rowActions('tickets', row.ticket_id, currentUser.role === 'admin' ? `add-ticket.html?id=${encodeURIComponent(row.ticket_id)}` : null, ticketHref(row), 'View', row.active, row);
+      if (h === 'action' || h === 'actions') return rowActions('tickets', row.ticket_id, null, ticketHref(row), 'View', row.active, row);
     }
     if (resource === 'projects') {
       if (h.includes('customer')) return esc(row.customer_name);
@@ -2208,13 +2278,19 @@
       if (h.includes('asset tag')) return currentUser?.role === 'customer' ? esc(row.asset_tag) : actionLink(publicRecordHref('asset-detail.html', row.asset_tag, row.asset_id), row.asset_tag, 'ticket-id');
       if (h.includes('asset name')) return esc(row.asset_name);
       if (h === 'type') return esc(row.type || '—');
-      if (h.includes('status')) return badge(row.status);
+      if (h.includes('asset status')) return badge(row.status || '—');
+      if (h === 'status') return badge(row.active === false ? 'Deactivated' : 'Active');
       if (h.includes('service catalog')) return esc(row.service_names || '—');
       if (h === 'vendor') return esc(row.vendor || '—');
       if (h === 'model') return esc(row.model || '—');
       if (h.includes('serial')) return esc(row.serial_no || '—');
       if (h.includes('ip address')) return esc(row.ip_address || '—');
-      if (h.includes('assigned to')) return esc(row.assigned_to || currentUser.fullname);
+      if (h.includes('assigned to') || h.includes('ownership')) {
+        const owner = [row.ownership, row.owner_name, row.assigned_to, currentUser?.fullname]
+          .map(value => String(value ?? '').trim())
+          .find(value => value && value !== '—');
+        return esc(owner || '—');
+      }
       if (h.includes('action')) return rowActions('assets', row.asset_id, currentUser?.role === 'admin' ? `add-asset.html?id=${row.asset_id}` : null, publicRecordHref('asset-detail.html', row.asset_tag, row.asset_id), 'View', row.active, row);
     }
     if (resource === 'users') {
@@ -2259,9 +2335,6 @@
     const cells = [...head.querySelectorAll('th')];
     // These two existing labels refer to business lifecycle status, not the
     // record's Active/Deactivated flag, so preserve them under explicit names.
-    if (resource === 'assets') {
-      cells.forEach(cell => { if (cell.textContent.trim().toLowerCase() === 'status') cell.textContent = 'ASSET STATUS'; });
-    }
     if (resource === 'users') {
       cells.forEach(cell => { if (cell.textContent.trim().toLowerCase() === 'account status') cell.textContent = 'STATUS'; });
     }
@@ -2319,15 +2392,7 @@
     }
     ensureActiveStatusColumn(resource, table);
     const tbody = table.querySelector('tbody'); if (!tbody) return;
-    if (resource === 'tickets') {
-      const statusIndexes = [...table.querySelectorAll('thead th')]
-        .map((th, index) => ({ th, index, label: th.textContent.replace(/\s+/g, ' ').trim() }))
-        .filter(item => /^(ticket )?status$/i.test(item.label))
-        .map(item => item.index);
-      statusIndexes.slice().reverse().forEach(index => {
-        table.querySelectorAll('tr').forEach(row => row.children[index]?.remove());
-      });
-    }
+    // Keep the ticket Status column: it is a business status, not an Active/Deactivated flag.
     const headerCells = [...table.querySelectorAll('thead th')];
     let headers = headerCells.map(th => th.textContent.replace(/\s+/g, ' ').trim());
     if (!headers.length) return;
@@ -2708,7 +2773,7 @@
     const tbody = table.querySelector('tbody');
     if (!tbody) return;
     if (head) {
-      head.innerHTML = '<tr><th>ASSET TAG</th><th>ASSET NAME</th><th>TYPE</th><th>ASSIGNED TO</th><th>ASSET STATUS</th><th>ACTIONS</th></tr>';
+      head.innerHTML = '<tr><th>ASSET TAG</th><th>ASSET NAME</th><th>TYPE</th><th>OWNERSHIP</th><th>ASSET STATUS</th><th>ACTIONS</th></tr>';
     }
     tbody.replaceChildren();
     (Array.isArray(rows) ? rows : []).forEach(asset => {
@@ -2718,7 +2783,11 @@
         <td><span class="ticket-id">${esc(asset.asset_tag || '—')}</span></td>
         <td>${esc(asset.asset_name || '—')}</td>
         <td>${esc(asset.type || '—')}</td>
-        <td>${esc(currentUser?.fullname || '—')}</td>
+        <td>${esc(
+          [asset.ownership, asset.owner_name, asset.assigned_to, currentUser?.fullname]
+            .map(value => String(value ?? '').trim())
+            .find(value => value && value !== '—') || '—'
+        )}</td>
         <td>${badge(asset.status || 'In service')}</td>
         <td>${actionLink(viewHref, 'View', 'btn btn-sm btn-view')}</td>`;
       tbody.appendChild(tr);
@@ -3011,7 +3080,10 @@
       if (from || to) {
         // Keep the register's existing date-range meaning: both bounds apply
         // to the record's primary date (Contract Start Date for contracts).
-        const raw = String(row.date || row.start_date || row.created_at || '').slice(0, 10);
+        const dateSource = resource === 'tickets'
+          ? row.created_at
+          : (row.date || row.start_date || row.created_at);
+        const raw = String(dateSource || '').slice(0, 10);
         if (!raw || (from && raw < from) || (to && raw > to)) return false;
       }
       return true;
@@ -3039,6 +3111,7 @@
     if (file !== 'contacts.html') return;
     const panel = document.querySelector('main .filters');
     if (!panel || panel.dataset.gpContactsSearchInstalled === '1') return;
+    panel.classList.add('filter-toolbar');
     panel.dataset.gpContactsSearchInstalled = '1';
     const input = panel.querySelector('input');
     const searchButton = panel.querySelector('button');
@@ -3074,14 +3147,33 @@
     // renderer and a scoped search box. Never generate generic filters or call
     // renderTable() for Contacts, because that restores the retired old UI.
     if (resource === 'contacts') return;
-    const rows = loadedRows[resource] || [];
+    let rows = loadedRows[resource] || [];
     if (!rows.length && !chooseTable(resource)) return;
     const table = chooseTable(resource); if (!table) return;
+    if (resource === 'assets') {
+      // Remove only repeated Asset Status columns; preserve distinct status fields
+      // such as the status of linked maintenance tickets.
+      const headerRow = table.querySelector('thead tr');
+      const seenAssetStatus = new Set();
+      const duplicateIndexes = [...(headerRow?.cells || [])]
+        .filter(cell => {
+          const label = String(cell.textContent || '').trim().toLowerCase().replace(/\s+/g, ' ');
+          if (label !== 'asset status') return false;
+          if (seenAssetStatus.has(label)) return true;
+          seenAssetStatus.add(label);
+          return false;
+        })
+        .map(cell => cell.cellIndex)
+        .sort((a, b) => b - a);
+      duplicateIndexes.forEach(index => {
+        table.querySelectorAll('tr').forEach(row => row.cells[index]?.remove());
+      });
+    }
     // Replace old prototype-only filter controls with one working, data-aware filter panel.
     document.querySelectorAll('.filters').forEach(panel => panel.closest('section.card')?.remove());
     document.querySelectorAll('.gp-user-role-tabs').forEach(tabs => tabs.remove());
     const section = document.createElement('section'); section.className = 'card gp-register-filter-card';
-    const panel = document.createElement('form'); panel.className = 'filters'; panel.style.margin = '0';
+    const panel = document.createElement('form'); panel.className = 'filters filter-toolbar'; panel.style.margin = '0';
     const grid = document.createElement('div'); grid.className = 'filter-grid gp-register-filter-grid';
     const addField = (label, key, type = 'select') => {
       const field = document.createElement('div'); field.className = 'field';
@@ -3204,9 +3296,21 @@
       });
       makeButton('Next', currentPage + 1, { disabled: currentPage >= totalPages });
     };
-    const run = (resetPage = true) => {
+    let ticketDateKey = null;
+    const run = async (resetPage = true) => {
       if (resource === 'users') table.dataset.userRoleTab = selectedUserRole;
       const values = {}; grid.querySelectorAll('[data-filter-key]').forEach(el => values[el.dataset.filterKey] = el.value);
+      if (isTicketRegister) {
+        const nextDateKey = `${values.from || ''}|${values.to || ''}`;
+        if (nextDateKey !== ticketDateKey) {
+          ticketDateKey = nextDateKey;
+          const query = new URLSearchParams();
+          if (values.from) query.set('from_date', values.from);
+          if (values.to) query.set('to_date', values.to);
+          rows = await api(`/api/tickets${query.toString() ? `?${query.toString()}` : ''}`);
+          loadedRows[resource] = rows;
+        }
+      }
       let filtered = applyRegisterFilters(resource, rows, values);
       if (resource === 'users') filtered = filtered.filter(r => String(r.role || '').toLowerCase() === selectedUserRole);
       if (isTicketRegister) {
@@ -3237,6 +3341,37 @@
     const search = grid.querySelector('input[data-filter-key="search"]'); search?.addEventListener('input', () => { clearTimeout(search._filterTimer); search._filterTimer = setTimeout(() => run(true), 180); });
     const foot = table.closest('.card')?.querySelector('.table-foot'); if (foot && !foot.querySelector('[data-filter-count]')) { const count = document.createElement('small'); count.dataset.filterCount = ''; count.style.marginLeft = '12px'; foot.querySelector('span')?.after(count); }
     run(true);
+
+    // Ticket status is shared workflow data. Refresh the current register from
+    // the same API endpoint periodically so an already-open Customer/Agent/Admin
+    // page does not keep showing a previous status after another role changes it.
+    // Keep the active filters and current pagination page during the silent refresh.
+    if (isTicketRegister) {
+      let ticketRegisterRefreshInFlight = false;
+      window.__gpRefreshTicketRegister = async () => {
+        if (ticketRegisterRefreshInFlight || document.visibilityState !== 'visible') return;
+        ticketRegisterRefreshInFlight = true;
+        try {
+          const values = {};
+          grid.querySelectorAll('[data-filter-key]').forEach(el => { values[el.dataset.filterKey] = el.value; });
+          const nextDateKey = `${values.from || ''}|${values.to || ''}`;
+          const query = new URLSearchParams();
+          if (values.from) query.set('from_date', values.from);
+          if (values.to) query.set('to_date', values.to);
+          const freshRows = await api(`/api/tickets${query.toString() ? `?${query.toString()}` : ''}`);
+          rows = Array.isArray(freshRows) ? freshRows : [];
+          loadedRows[resource] = rows;
+          // run(false) reuses the freshly fetched rows and retains filters/page.
+          ticketDateKey = nextDateKey;
+          await run(false);
+        } catch (error) {
+          // Keep the last good register visible if a temporary refresh fails.
+          console.warn('Ticket register status refresh failed:', error);
+        } finally {
+          ticketRegisterRefreshInFlight = false;
+        }
+      };
+    }
   }
   async function refreshListKeepingViewport(resource, recordId) {
     const startY = window.scrollY;
@@ -3401,13 +3536,27 @@
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8;' }));
     const a = document.createElement('a'); a.href = url; a.download = `golden-pride-${resource}.csv`; a.click(); URL.revokeObjectURL(url);
   }
-  async function uploadTicketAttachments(form) {
+  function isTicketPhotoName(value) {
+    return /\.(?:jpe?g|png|gif|webp|heic|heif)$/i.test(String(value || '').split(/[?#]/)[0]);
+  }
+
+  function countTicketPhotoReferences(value) {
+    return String(value || '').split(/\r?\n/).map(item => item.trim()).filter(item => item && isTicketPhotoName(item)).length;
+  }
+
+  async function uploadTicketAttachments(form, ticketId = null) {
     const input = form.querySelector('input[type="file"][data-ticket-attachments]');
     const files = [...(input?.files || [])];
     if (!files.length) return '';
+    const existing = String(form.dataset.gpExistingAttachmentReference || '').split(/\r?\n/).filter(Boolean);
+    const existingPhotoCount = Number(form.dataset.gpExistingAttachmentPhotoCount || countTicketPhotoReferences(existing.join('\n')));
+    const newPhotoCount = files.filter(file => isTicketPhotoName(file.name)).length;
+    if (existingPhotoCount + newPhotoCount > 10) {
+      throw new Error(`This ticket already has ${existingPhotoCount} photo(s). A maximum of 10 photos is allowed across the entire ticket, including notes.`);
+    }
     const uploaded = [];
     for (const file of files) {
-      if (file.size > 10 * 1024 * 1024) throw new Error(`${file.name} is larger than 10 MB.`);
+      if (file.size > 25 * 1024 * 1024) throw new Error(`${file.name} is larger than 25 MB.`);
       const dataUrl = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = () => resolve(String(reader.result || ''));
@@ -3417,7 +3566,7 @@
       const encoded = dataUrl.split(',').pop() || '';
       const result = await api('/api/ticket-attachments/upload', {
         method: 'POST',
-        body: JSON.stringify({ filename: file.name, content_type: file.type || 'application/octet-stream', content_base64: encoded })
+        body: JSON.stringify({ filename: file.name, content_type: file.type || 'application/octet-stream', content_base64: encoded, ...(ticketId ? { ticket_id: String(ticketId) } : {}) })
       });
       if (result?.url) uploaded.push(result.url);
     }
@@ -3425,6 +3574,13 @@
   }
   async function handleStandardForm(cfg) {
     const form = getMainForm(); if (!form) return;
+    if (['add-ticket.html', 'user-create-ticket.html'].includes(file)) {
+      const ticketPhotoInput = form.querySelector('input[type="file"][data-ticket-attachments]');
+      if (ticketPhotoInput && !ticketPhotoInput.dataset.gpPhotoPreviewBound) {
+        ticketPhotoInput.dataset.gpPhotoPreviewBound = '1';
+        ticketPhotoInput.addEventListener('change', () => previewTicketAttachments(ticketPhotoInput, form));
+      }
+    }
     const formRecordId = file === 'add-contact.html' ? (resolvedContactFormRecordId || idParam) : idParam;
     const id = formRecordId && !cfg.alwaysUpdate ? formRecordId : (cfg.alwaysUpdate ? formRecordId : null);
     form.addEventListener('submit', async ev => {
@@ -3450,7 +3606,7 @@
         }
         validateFormBeforeSave(file, payload);
         if (['add-ticket.html', 'user-create-ticket.html'].includes(file)) {
-          const uploadedReferences = await uploadTicketAttachments(form);
+          const uploadedReferences = await uploadTicketAttachments(form, id || null);
           const existingReferences = String(form.dataset.gpExistingAttachmentReference || '')
             .split(/\r?\n/).map(value => value.trim()).filter(Boolean);
           const newReferences = String(uploadedReferences || '')
@@ -3477,6 +3633,11 @@
             const service = (lookupData.services || []).find(x => String(x.code_id) === String(payload.service_code));
             if (!service) throw new Error('Select a valid Request Type from the Service Catalog.');
           }
+        }
+        if (file === 'user-create-ticket.html') {
+          if (!payload.service_code) throw new Error('Select a Service / Request Type from the Service Catalog.');
+          const customerService = (lookupData.services || []).find(x => String(x.code_id) === String(payload.service_code));
+          if (!customerService || customerService.customer_visible === false) throw new Error('Select a customer-visible Service / Request Type.');
         }
         if (file === 'add-contact.html') {
           if (!payload.customer_id) throw new Error('Select the contact’s customer.');
@@ -3545,14 +3706,7 @@
   }
 
   function removeTicketStatusPills() {
-    const ticketStatusLabels = new Set([
-      'open', 'new', 'in progress', 'in-progress', 'pending',
-      'pending customer', 'waiting for customer', 'resolved', 'closed'
-    ]);
-    document.querySelectorAll('main .inline .badge').forEach(pill => {
-      const label = pill.textContent.trim().replace(/\s+/g, ' ').toLowerCase();
-      if (ticketStatusLabels.has(label)) pill.remove();
-    });
+    // Ticket status is important operational information; keep it visible for every role.
   }
 
   function formatSlaCountdown(targetValue) {
@@ -3605,6 +3759,68 @@
     }
   }
 
+  async function renderTicketHistory(ticket, targetColumn = null) {
+    const hostColumn = targetColumn || [...document.querySelectorAll('main .two-col > div')][1];
+    if (!hostColumn) return;
+    let card = hostColumn.querySelector('[data-ticket-history-card]');
+    if (!card) {
+      card = document.createElement('section');
+      card.className = 'card';
+      card.dataset.ticketHistoryCard = '';
+      card.innerHTML = '<div class="card-head"><h2>Ticket history log</h2></div><div class="card-body"><div class="ticket-history-scroll" data-ticket-history-items><p class="subtitle">Loading ticket history…</p></div></div>';
+      const sla = [...hostColumn.querySelectorAll('section.card')].find(item => /sla overview/i.test(item.querySelector('h2')?.textContent || ''));
+      if (sla) sla.after(card); else hostColumn.append(card);
+    }
+    try {
+      const history = await api(`/api/tickets/${ticket.ticket_id}/history`);
+      const items = card.querySelector('[data-ticket-history-items]');
+      const assignedAt = history.assigned_at ? new Date(history.assigned_at).toLocaleString() : '—';
+      const assignment = `<div class="ticket-history-entry"><strong>Assigned Agent</strong><small>${esc(history.assigned_agent || 'Unassigned')}</small></div><div class="ticket-history-entry"><strong>Assigned Time</strong><small>${esc(assignedAt)}</small></div>`;
+      const feed = (history.items || []).map(item => `<div class="ticket-history-entry"><strong>${esc(item.details || item.action || 'Ticket updated')}</strong><small>${esc(item.actor_name || 'System')} · ${esc(item.actor_role || 'system')} · ${esc(item.created_at ? new Date(item.created_at).toLocaleString() : '—')}</small></div>`).join('');
+      items.innerHTML = assignment + (feed || '<p class="subtitle">No ticket activity has been recorded.</p>');
+    } catch (error) {
+      const items = card.querySelector('[data-ticket-history-items]');
+      if (items) items.textContent = error.message || 'Ticket history could not be loaded.';
+    }
+  }
+
+  function ticketAttachmentGalleryHtml(value) {
+    const items = String(value || '')
+      .split(/\r?\n|,\s*(?=\/uploads\/)/)
+      .map(item => item.trim())
+      .filter(Boolean);
+    if (!items.length) return '<span class="subtitle">No files or photos attached.</span>';
+    return `<div class="note-photo-list">${items.map(item => {
+      if (isTicketPhotoName(item)) {
+        const label = item.split('/').pop() || 'Ticket photo';
+        return `<button class="note-photo-link gp-photo-trigger" type="button" data-gp-photo-open title="View ${esc(label)}" disabled><img class="note-photo-thumb" data-ticket-photo-url="${esc(item)}" alt="${esc(label)}" loading="lazy"><span class="gp-photo-loading">Loading…</span></button>`;
+      }
+      if (/^\/api\/ticket-attachments\/|^\/uploads\/|^https?:\/\//i.test(item)) {
+        return `<a href="${esc(item)}" target="_blank" rel="noopener">${esc(item.split('/').pop() || 'Open attachment')}</a>`;
+      }
+      return `<span>${esc(item)}</span>`;
+    }).join('')}</div>`;
+  }
+
+  function renderTicketAttachmentCard(ticket, targetColumn = null) {
+    const host = targetColumn || [...document.querySelectorAll('main .two-col > div')][1];
+    if (!host) return;
+    let card = host.querySelector('[data-ticket-attachments-card]');
+    if (!card) {
+      card = document.createElement('section');
+      card.className = 'card';
+      card.dataset.ticketAttachmentsCard = '';
+      card.innerHTML = '<div class="card-head"><h2>Ticket files and photos</h2></div><div class="card-body" data-ticket-attachment-gallery></div>';
+      const sla = [...host.querySelectorAll('section.card')].find(item => /sla overview/i.test(item.querySelector('h2')?.textContent || ''));
+      if (sla) sla.after(card); else host.append(card);
+    }
+    const gallery = card.querySelector('[data-ticket-attachment-gallery]');
+    if (gallery) {
+      gallery.innerHTML = ticketAttachmentGalleryHtml(ticket.attachment_reference);
+      loadTicketPhotoThumbnails(gallery);
+    }
+  }
+
   async function handleTicketDetail() {
     const form = getMainForm();
     if (!ticketLookupParam) {
@@ -3618,7 +3834,10 @@
       document.querySelectorAll('.breadcrumb').forEach(b => { if (b.textContent.toLowerCase().includes('ticket')) b.innerHTML = `<a href="tickets.html">Tickets</a> / ${esc(ticket.ticket_code)}`; });
       const h1 = document.querySelector('main h1'); if (h1) h1.textContent = `Ticket ${ticket.ticket_code}`;
       const editLink = [...document.querySelectorAll('a')].find(a => /edit ticket/i.test(a.textContent));
-      if (editLink) { editLink.href = `add-ticket.html?id=${encodeURIComponent(ticket.ticket_id)}`; if (['customer', 'agent'].includes(currentUser.role)) editLink.style.display = 'none'; }
+      if (editLink) editLink.remove();
+      // Keep Ticket Properties available to staff. Admins can manage ticket
+      // properties; assigned Agents can update status only. Customer access
+      // remains on the separate read-only user-ticket-detail page.
       removeTicketStatusPills();
       const pills = document.querySelectorAll('.inline .badge, .inline .code');
       pills.forEach(el => { if (/priority/i.test(el.textContent)) el.textContent = `${ticket.priority || 'Medium'} priority`; else if (el.classList.contains('code')) el.textContent = ticket.ticket_code; });
@@ -3633,7 +3852,12 @@
         fields.forEach((field, i) => { const strong = field.querySelector('strong'); if (strong && values[i] !== undefined) strong.textContent = values[i] || '—'; });
       }
       renderTicketSlaOverview(ticket);
-      if (form) {
+      const staffRightColumn = [...document.querySelectorAll('main .two-col > div')][1];
+      if (staffRightColumn) {
+        renderTicketAttachmentCard(ticket, staffRightColumn);
+        await renderTicketHistory(ticket, staffRightColumn);
+      }
+      if (form && ['admin', 'agent'].includes(currentUser?.role)) {
         form.querySelectorAll('.field').forEach(field => { const label = labelForField(field); const key = cfgFieldForTicket(label); if (key) setField(field, ticket[key], file, label); });
         const statusField = [...form.querySelectorAll('.field')].find(field => labelForField(field) === 'status');
         const statusSelect = statusField?.querySelector('select');
@@ -3649,15 +3873,21 @@
         if (isAgent) {
           form.querySelectorAll('.field').forEach(field => { if (labelForField(field) !== 'status') { field.hidden = true; field.style.display = 'none'; } });
           if (!isAssignedAgent) {
-            if (statusField) { statusField.hidden = true; statusField.style.display = 'none'; }
+            // Show the current status to every team Agent, but keep the control
+            // read-only unless this Agent is explicitly assigned to the ticket.
+            if (statusSelect) statusSelect.disabled = true;
             form.querySelectorAll('[type="submit"]').forEach(button => { button.hidden = true; button.style.display = 'none'; });
-            const hint = document.createElement('div'); hint.className = 'notice'; hint.textContent = 'Only the Agent explicitly assigned to this ticket can change its status. You can view this Team ticket here.';
+            const hint = document.createElement('div'); hint.className = 'notice'; hint.textContent = 'You can view this ticket status, but only the Agent explicitly assigned to this ticket can change it.';
             form.closest('.card')?.querySelector('.card-body')?.prepend(hint);
           } else {
             const hint = document.createElement('small'); hint.className = 'field-hint'; hint.textContent = 'You can update the ticket status. Other ticket properties are managed by Admin.';
             statusField?.appendChild(hint);
             const submit = form.querySelector('[type="submit"]'); if (submit) submit.textContent = 'Update status';
           }
+        } else if (currentUser?.role === 'admin') {
+          const hint = document.createElement('small'); hint.className = 'field-hint'; hint.textContent = 'Admin can update ticket status, assignment and due date here. Customer ticket editing remains disabled.';
+          statusField?.appendChild(hint);
+          const submit = form.querySelector('[type="submit"]'); if (submit) submit.textContent = 'Update properties';
         }
         const dueDateInput = [...form.querySelectorAll('.field')].find(field => labelForField(field) === 'due date')?.querySelector('input[type="date"]');
         if (dueDateInput) {
@@ -3733,7 +3963,7 @@
       const isAgentView = currentUser?.role === 'agent';
       const isAssignedAgent = isAgentView && Number(ticket.assigned_agent_id || 0) === Number(currentUser?.user_id || 0);
       const canPostConversation = !isAgentView || isAssignedAgent;
-      body.innerHTML = '<div data-replies></div>' + (canPostConversation ? '<form data-staff-reply-form class="staff-reply-form" style="margin-top:16px"><div class="field"><label data-reply-label>Public reply</label><textarea class="textarea" placeholder="Write a reply to the customer" required></textarea></div><div class="reply-mode-wrap"><span class="reply-mode-caption">Message type</span><div class="reply-mode-switch" role="group" aria-label="Choose message type"><button class="reply-mode-option is-selected" type="button" data-reply-mode="public" aria-pressed="true">Public reply</button><button class="reply-mode-option" type="button" data-reply-mode="internal" aria-pressed="false">🔒 Internal note</button></div><p class="reply-mode-hint" data-internal-note-hint>Visible to the customer and staff.</p></div><div class="form-actions"><button class="btn btn-primary" type="submit" data-reply-submit>Send reply</button></div></form>' : '<p class="subtitle">Only the Agent assigned to this ticket can reply or add an internal note. Other team Agents have read-only access.</p>');
+      body.innerHTML = '<div data-replies></div>' + (canPostConversation ? '<form data-staff-reply-form class="staff-reply-form" style="margin-top:16px"><div class="field"><label data-reply-label>Public reply</label><textarea class="textarea" placeholder="Write a reply to the customer" required></textarea></div><div class="field note-attachment-field"><label>Attach photos</label><input class="input" type="file" accept="image/*" multiple data-note-attachments><small class="field-hint">Up to 10 photos total per ticket · 25 MB per photo</small><div data-note-attachment-preview class="note-attachment-preview"></div></div><div class="reply-mode-wrap"><span class="reply-mode-caption">Message type</span><div class="reply-mode-switch" role="group" aria-label="Choose message type"><button class="reply-mode-option is-selected" type="button" data-reply-mode="public" aria-pressed="true">Public reply</button><button class="reply-mode-option" type="button" data-reply-mode="internal" aria-pressed="false">🔒 Internal note</button></div><p class="reply-mode-hint" data-internal-note-hint>Visible to the customer and staff.</p></div><div class="form-actions"><button class="btn btn-primary" type="submit" data-reply-submit>Send reply</button></div></form>' : '<p class="subtitle">Only the Agent assigned to this ticket can reply or add an internal note. Other team Agents have read-only access.</p>');
       let replies = await api(`/api/tickets/${ticket.ticket_id}/replies`); renderReplies(replies, ticket);
       // Keep the open ticket conversation current when Admin or Customer adds
       // a public reply. Internal-note filtering is enforced by the API.
@@ -3742,7 +3972,9 @@
       const form = body.querySelector('[data-staff-reply-form]'); const textarea = form.querySelector('textarea'); const modeButtons = [...form.querySelectorAll('[data-reply-mode]')]; let internalMode = false;
       const updateNoteMode = () => { form.classList.toggle('is-internal-note', internalMode); modeButtons.forEach(button => { const selected = button.dataset.replyMode === (internalMode ? 'internal' : 'public'); button.classList.toggle('is-selected', selected); button.setAttribute('aria-pressed', String(selected)); }); form.querySelector('[data-reply-label]').textContent = internalMode ? 'Internal note' : 'Public reply'; textarea.placeholder = internalMode ? 'Write a private note for Admin and the assigned Agent only' : 'Write a reply to the customer'; form.querySelector('[data-internal-note-hint]').textContent = internalMode ? 'Admin + assigned Agent only · Not visible to customers or other team Agents' : 'Visible to the customer and staff'; form.querySelector('[data-reply-submit]').textContent = internalMode ? 'Add internal note' : 'Send reply'; };
       modeButtons.forEach(button => button.addEventListener('click', () => { internalMode = button.dataset.replyMode === 'internal'; updateNoteMode(); }));
-      form.addEventListener('submit', async ev => { ev.preventDefault(); if (form.dataset.gpSubmitting === '1') return; const text = textarea.value.trim(); if (!text) return; form.dataset.gpSubmitting = '1'; const sendButton = form.querySelector('[data-reply-submit]'); const oldText = sendButton?.textContent || 'Send reply'; if (sendButton) { sendButton.disabled = true; sendButton.textContent = 'Sending…'; } const internal = internalMode; try { await api(`/api/tickets/${ticket.ticket_id}/replies`, { method: 'POST', body: JSON.stringify({ body: text, is_internal: internal }) }); textarea.value = ''; internalMode = false; updateNoteMode(); toast(internal ? 'Internal note saved for Admin and the assigned Agent only.' : 'Reply sent to the customer.'); replies = await api(`/api/tickets/${ticket.ticket_id}/replies`); renderReplies(replies, ticket); } catch (e) { toast(e.message, 'error'); } finally { form.dataset.gpSubmitting = '0'; if (sendButton && sendButton.isConnected) { sendButton.disabled = false; sendButton.textContent = internal ? 'Add internal note' : 'Send reply'; } } });
+      const noteInput = form.querySelector('[data-note-attachments]');
+      noteInput?.addEventListener('change', () => previewNoteAttachments(noteInput, ticket));
+      form.addEventListener('submit', async ev => { ev.preventDefault(); if (form.dataset.gpSubmitting === '1') return; const text = textarea.value.trim(); if (!text) return; form.dataset.gpSubmitting = '1'; const sendButton = form.querySelector('[data-reply-submit]'); const oldText = sendButton?.textContent || 'Send reply'; if (sendButton) { sendButton.disabled = true; sendButton.textContent = 'Sending…'; } const internal = internalMode; try { const photoCount = [...(noteInput?.files || [])].length; const attachment_reference = await uploadNoteAttachments(form, ticket.ticket_id, ticket); const saved = await api(`/api/tickets/${ticket.ticket_id}/replies`, { method: 'POST', body: JSON.stringify({ body: text, is_internal: internal, attachment_reference }) }); if (Number.isFinite(Number(saved?.photo_attachment_count))) ticket.photo_attachment_count = Number(saved.photo_attachment_count); else ticket.photo_attachment_count = Number(ticket.photo_attachment_count || 0) + photoCount; textarea.value = ''; if (noteInput) noteInput.value = ''; previewNoteAttachments(noteInput, ticket); internalMode = false; updateNoteMode(); toast(internal ? 'Internal note saved for Admin and the assigned Agent only.' : 'Reply sent to the customer.'); replies = await api(`/api/tickets/${ticket.ticket_id}/replies`); renderReplies(replies, ticket); } catch (e) { toast(e.message, 'error'); } finally { form.dataset.gpSubmitting = '0'; if (sendButton && sendButton.isConnected) { sendButton.disabled = false; sendButton.textContent = internal ? 'Add internal note' : 'Send reply'; } } });
     } catch (e) {
       toast(e.message, 'error');
       if (e.status === 404 && !document.querySelector('main .notice.warning')) {
@@ -3759,25 +3991,48 @@
     if (!id) { const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Please open this ticket from My Tickets so its ticket number is included.'; document.querySelector('.breadcrumb')?.after(notice); return; }
     try {
       const ticket = await api(`/api/tickets/${encodeURIComponent(id)}`);
+      // The old customer detail template contained a hard-coded "In progress"
+      // badge. Always render the authoritative status returned by the API.
+      const renderCustomerTicketStatus = status => {
+        const statusValue = String(status || 'Open');
+        const headerStatus = document.querySelector('[data-ticket-status]');
+        if (headerStatus) {
+          const holder = document.createElement('span');
+          holder.innerHTML = badge(statusValue);
+          const nextBadge = holder.firstElementChild;
+          if (nextBadge) {
+            nextBadge.dataset.ticketStatus = '';
+            headerStatus.replaceWith(nextBadge);
+          }
+        }
+        const detailStatus = document.querySelector('[data-ticket-status-detail]');
+        if (detailStatus) detailStatus.innerHTML = badge(statusValue);
+      };
+      const headerTicketCode = document.querySelector('[data-ticket-code]');
+      if (headerTicketCode) headerTicketCode.textContent = ticket.ticket_code || `TKT-${ticket.ticket_id}`;
+      renderCustomerTicketStatus(ticket.status);
       removeTicketStatusPills();
       const assignedSummary = [...document.querySelectorAll('.item')].find(item => /assigned (team|to)/i.test(item.textContent));
       if (assignedSummary) { const label = assignedSummary.querySelector('span'); const value = assignedSummary.querySelector('strong'); if (label) label.textContent = 'Assigned to'; if (value) value.textContent = ticket.assigned || 'Service Desk'; }
       const heading = document.querySelector('main h1'); if (heading) heading.textContent = `${ticket.ticket_code} · ${ticket.subject}`;
       document.querySelectorAll('.breadcrumb').forEach(b => { if (b.textContent.toLowerCase().includes('ticket')) b.innerHTML = `<a href="my-tickets.html">My tickets</a> / ${esc(ticket.ticket_code)}`; });
-      const attachmentItems = String(ticket.attachment_reference || '').split(/\r?\n|,\s*(?=\/uploads\/)/).map(value => value.trim()).filter(Boolean);
-      const attachmentHtml = attachmentItems.length ? attachmentItems.map(value => /^\/api\/ticket-attachments\/|^\/uploads\/|^https?:\/\//i.test(value) ? `<a href="${esc(value)}" target="_blank" rel="noopener">${esc(value.split('/').pop() || 'Open attachment')}</a>` : `<span>${esc(value)}</span>`).join('<br>') : '—';
+      const attachmentHtml = ticketAttachmentGalleryHtml(ticket.attachment_reference);
       const detailCard = document.createElement('section');
       detailCard.className = 'card gp-customer-ticket-details';
-      detailCard.innerHTML = `<div class="card-head"><div><h2>Ticket details</h2><p class="subtitle">Complete information for your support request.</p></div></div><div class="card-body"><div class="form-grid"><div class="field"><label>Ticket Number</label><strong>${esc(ticket.ticket_code || '—')}</strong></div><div class="field"><label>Priority</label><strong>${esc(ticket.priority || '—')}</strong></div><div class="field"><label>Customer Company</label><strong>${esc(ticket.customer_name || '—')}</strong></div><div class="field"><label>Project</label><strong>${esc(ticket.project_name || '—')}</strong></div><div class="field"><label>Contact</label><strong>${esc(ticket.contact_name || '—')}</strong></div><div class="field"><label>Contract</label><strong>${esc(ticket.contract_code || ticket.contract_name || '—')}</strong></div><div class="field"><label>Support Plan</label><strong>${esc(ticket.plan_name || '—')}</strong></div><div class="field"><label>Request Type</label><strong>${esc(ticket.service_name || ticket.type || '—')}</strong></div><div class="field"><label>Assigned To</label><strong>${esc(ticket.assigned || 'Service Desk')}</strong></div><div class="field"><label>Created</label><strong>${esc(ticket.created_at ? new Date(ticket.created_at).toLocaleString() : ticket.date || '—')}</strong></div><div class="field"><label>Last Updated</label><strong>${esc(ticket.updated_at ? new Date(ticket.updated_at).toLocaleString() : '—')}</strong></div><div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(ticket.description || 'No description provided.')}</div></div><div class="field full"><label>Files and Photos</label><div>${attachmentHtml}</div></div></div></div>`;
+      detailCard.innerHTML = `<div class="card-head"><div><h2>Ticket details</h2><p class="subtitle">Complete information for your support request.</p></div></div><div class="card-body"><div class="form-grid"><div class="field"><label>Ticket Number</label><strong>${esc(ticket.ticket_code || '—')}</strong></div><div class="field"><label>Ticket Status</label><div data-ticket-status-detail>${badge(ticket.status || 'Open')}</div></div><div class="field"><label>Priority</label><strong>${esc(ticket.priority || '—')}</strong></div><div class="field"><label>Customer Company</label><strong>${esc(ticket.customer_name || '—')}</strong></div><div class="field"><label>Project</label><strong>${esc(ticket.project_name || '—')}</strong></div><div class="field"><label>Contact</label><strong>${esc(ticket.contact_name || '—')}</strong></div><div class="field"><label>Contract</label><strong>${esc(ticket.contract_code || ticket.contract_name || '—')}</strong></div><div class="field"><label>Support Plan</label><strong>${esc(ticket.plan_name || '—')}</strong></div><div class="field"><label>Request Type</label><strong>${esc(ticket.service_name || ticket.type || '—')}</strong></div><div class="field"><label>Assigned To</label><strong>${esc(ticket.assigned || 'Service Desk')}</strong></div><div class="field"><label>Created</label><strong>${esc(ticket.created_at ? new Date(ticket.created_at).toLocaleString() : ticket.date || '—')}</strong></div><div class="field"><label>Last Updated</label><strong>${esc(ticket.updated_at ? new Date(ticket.updated_at).toLocaleString() : '—')}</strong></div><div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(ticket.description || 'No description provided.')}</div></div><div class="field full"><label>Files and Photos</label><div>${attachmentHtml}</div></div></div></div>`;
       const twoCol = document.querySelector('main .two-col');
       if (twoCol && !document.querySelector('.gp-customer-ticket-details')) twoCol.parentNode.insertBefore(detailCard, twoCol);
+      loadTicketPhotoThumbnails(detailCard);
       if (twoCol && !document.querySelector('.gp-customer-ticket-sla')) {
         const slaCard = document.createElement('section');
         slaCard.className = 'card gp-customer-ticket-sla';
         slaCard.innerHTML = '<div class="card-head"><h2>SLA overview</h2></div><div class="card-body item-list"></div>';
-        twoCol.parentNode.insertBefore(slaCard, twoCol);
+        const customerRightColumn = twoCol.children[1] || twoCol;
+        customerRightColumn.append(slaCard);
         renderTicketSlaOverview(ticket, slaCard);
       }
+      const customerRightColumn = twoCol?.children[1] || null;
+      if (customerRightColumn) await renderTicketHistory(ticket, customerRightColumn);
       let replies = await api(`/api/tickets/${ticket.ticket_id}/replies`);
       if (['resolved', 'closed'].includes(String(ticket.status || '').trim().toLowerCase()) && twoCol && !document.querySelector('[data-resolution-confirmation]')) {
         const confirmation = document.createElement('section');
@@ -3810,37 +4065,47 @@
       }
       // Capture the reply form before adding the editor so it remains the conversation form.
       const replyForm = getMainForm();
-      if (twoCol && !document.querySelector('[data-customer-ticket-editor]')) {
-        const editor = document.createElement('section');
-        editor.className = 'card';
-        editor.dataset.customerTicketEditor = '';
-        editor.style.marginBottom = '16px';
-        editor.innerHTML = `<div class="card-head" style="justify-content:space-between;align-items:center"><div><h2>Edit your request</h2><p class="subtitle">You can update the subject, priority and problem description, even after the request is resolved.</p></div><button class="btn" type="button" data-toggle-ticket-editor>Edit request</button></div><div class="card-body" data-ticket-editor-body hidden><form data-ticket-editor-form><div class="form-grid"><div class="field"><label>Subject *</label><input class="input" name="subject" type="text" maxlength="180" required value="${esc(ticket.subject || '')}"></div><div class="field"><label>Priority</label><select class="select" name="priority"><option value="Low">Low</option><option value="Medium">Medium</option><option value="High">High</option><option value="Critical">Critical</option></select></div><div class="field full"><label>Problem description *</label><textarea class="textarea" name="description" rows="5" required>${esc(ticket.description || '')}</textarea></div></div><div class="form-actions"><button class="btn" type="button" data-cancel-ticket-edit>Cancel</button><button class="btn btn-primary" type="submit">Save changes</button></div></form></div>`;
-        twoCol.parentNode.insertBefore(editor, twoCol);
-        const editorForm = editor.querySelector('[data-ticket-editor-form]');
-        const priority = editorForm.querySelector('[name="priority"]'); priority.value = ticket.priority || 'Medium';
-        const body = editor.querySelector('[data-ticket-editor-body]');
-        const toggle = editor.querySelector('[data-toggle-ticket-editor]');
-        const closeEditor = () => { body.hidden = true; toggle.textContent = 'Edit request'; };
-        toggle.addEventListener('click', () => { body.hidden = !body.hidden; toggle.textContent = body.hidden ? 'Edit request' : 'Close editor'; });
-        editor.querySelector('[data-cancel-ticket-edit]').addEventListener('click', closeEditor);
-        editorForm.addEventListener('submit', async ev => {
-          ev.preventDefault(); if (editorForm.dataset.gpSubmitting === '1') return;
-          const subject = editorForm.elements.subject.value.trim();
-          const description = editorForm.elements.description.value.trim();
-          if (!subject || !description) { toast('Enter both a subject and problem description.', 'error'); return; }
-          editorForm.dataset.gpSubmitting = '1';
-          const save = editorForm.querySelector('[type="submit"]'); const original = save.textContent; save.disabled = true; save.textContent = 'Saving…';
-          try {
-            const updated = await api(`/api/tickets/${ticket.ticket_id}`, { method: 'PUT', body: JSON.stringify({ subject, description, priority: priority.value }) });
-            toast(updated.status === 'Open' && ['Resolved', 'Closed'].includes(String(ticket.status || '')) ? 'Your request was updated and reopened.' : 'Your request was updated.');
-            location.reload();
-          } catch (e) { toast(e.message, 'error'); }
-          finally { editorForm.dataset.gpSubmitting = '0'; if (save.isConnected) { save.disabled = false; save.textContent = original; } }
-        });
+      if (replyForm && !replyForm.querySelector('[data-note-attachments]')) {
+        const field = document.createElement('div');
+        field.className = 'field note-attachment-field';
+        field.innerHTML = '<label>Attach photos</label><input class="input" type="file" accept="image/*" multiple data-note-attachments><small class="field-hint">Up to 10 photos total per ticket · 25 MB per photo</small><div data-note-attachment-preview class="note-attachment-preview"></div>';
+        replyForm.querySelector('.form-actions')?.before(field);
       }
-      if (replyForm) replyForm.addEventListener('submit', async ev => { ev.preventDefault(); if (replyForm.dataset.gpSubmitting === '1') return; const textarea = replyForm.querySelector('textarea'); const body = textarea?.value.trim(); if (!body) { toast('Write a reply before sending.', 'error'); return; } replyForm.dataset.gpSubmitting = '1'; const sendButton = replyForm.querySelector('[type="submit"]'); const oldText = sendButton?.textContent || 'Send reply'; if (sendButton) { sendButton.disabled = true; sendButton.textContent = 'Sending…'; } try { await api(`/api/tickets/${ticket.ticket_id}/replies`, { method: 'POST', body: JSON.stringify({ body, is_internal: false }) }); textarea.value = ''; toast('Reply sent.'); replies = await api(`/api/tickets/${ticket.ticket_id}/replies`); renderReplies(replies, ticket); } catch (e) { toast(e.message, 'error'); } finally { replyForm.dataset.gpSubmitting = '0'; if (sendButton && sendButton.isConnected) { sendButton.disabled = false; sendButton.textContent = oldText; } } });
+      // Customer ticket detail is read-only after creation; customers can use
+      // Public Reply and the resolution confirmation/reopen actions below.
+      if (replyForm) {
+        const noteInput = replyForm.querySelector('[data-note-attachments]');
+        noteInput?.addEventListener('change', () => previewNoteAttachments(noteInput, ticket));
+        replyForm.addEventListener('submit', async ev => { ev.preventDefault(); if (replyForm.dataset.gpSubmitting === '1') return; const textarea = replyForm.querySelector('textarea'); const body = textarea?.value.trim(); if (!body) { toast('Write a reply before sending.', 'error'); return; } replyForm.dataset.gpSubmitting = '1'; const sendButton = replyForm.querySelector('[type="submit"]'); const oldText = sendButton?.textContent || 'Send reply'; if (sendButton) { sendButton.disabled = true; sendButton.textContent = 'Sending…'; } try { const photoCount = [...(noteInput?.files || [])].length; const attachment_reference = await uploadNoteAttachments(replyForm, ticket.ticket_id, ticket); const saved = await api(`/api/tickets/${ticket.ticket_id}/replies`, { method: 'POST', body: JSON.stringify({ body, is_internal: false, attachment_reference }) }); if (Number.isFinite(Number(saved?.photo_attachment_count))) ticket.photo_attachment_count = Number(saved.photo_attachment_count); else ticket.photo_attachment_count = Number(ticket.photo_attachment_count || 0) + photoCount; textarea.value = ''; if (noteInput) noteInput.value = ''; previewNoteAttachments(noteInput, ticket); toast('Reply sent.'); replies = await api(`/api/tickets/${ticket.ticket_id}/replies`); renderReplies(replies, ticket); } catch (e) { toast(e.message, 'error'); } finally { replyForm.dataset.gpSubmitting = '0'; if (sendButton && sendButton.isConnected) { sendButton.disabled = false; sendButton.textContent = oldText; } } });
+      }
       renderReplies(replies, ticket);
+      // Keep the customer detail status synchronized with Admin/Agent changes
+      // while this page remains open. This refresh changes only the status UI,
+      // so a customer drafting a reply is not interrupted.
+      let statusRefreshBusy = false;
+      const refreshCustomerTicketStatus = async () => {
+        if (statusRefreshBusy || document.visibilityState !== 'visible') return;
+        statusRefreshBusy = true;
+        try {
+          const latestTicket = await api(`/api/tickets/${ticket.ticket_id}`);
+          if (latestTicket?.status && String(latestTicket.status) !== String(ticket.status)) {
+            ticket.status = latestTicket.status;
+            renderCustomerTicketStatus(ticket.status);
+          }
+        } catch (_error) {
+          // A temporary refresh failure should not interrupt customer replies.
+        } finally {
+          statusRefreshBusy = false;
+        }
+      };
+      const statusRefreshTimer = window.setInterval(refreshCustomerTicketStatus, 15000);
+      window.addEventListener('focus', refreshCustomerTicketStatus);
+      document.addEventListener('visibilitychange', refreshCustomerTicketStatus);
+      window.addEventListener('pagehide', () => {
+        window.clearInterval(statusRefreshTimer);
+        window.removeEventListener('focus', refreshCustomerTicketStatus);
+        document.removeEventListener('visibilitychange', refreshCustomerTicketStatus);
+      }, { once: true });
       // Customer portal also refreshes the shared conversation so staff
       // public replies appear without requiring a manual browser reload.
       startTicketReplyRefresh(ticket.ticket_id, ticket, () => replies, (latest) => { replies = latest; });
@@ -3855,13 +4120,159 @@
       }
     }
   }
+  function ensureTicketPhotoViewer() {
+    let dialog = document.querySelector('[data-gp-photo-viewer]');
+    if (dialog) return dialog;
+    dialog = document.createElement('dialog');
+    dialog.className = 'gp-photo-viewer';
+    dialog.dataset.gpPhotoViewer = '';
+    dialog.setAttribute('aria-label', 'Full-size ticket photo');
+    dialog.innerHTML = '<button class="gp-photo-viewer-close" type="button" data-gp-photo-viewer-close aria-label="Close photo">×</button><img data-gp-photo-viewer-image alt="Full-size ticket attachment">';
+    document.body.append(dialog);
+    dialog.querySelector('[data-gp-photo-viewer-close]').addEventListener('click', () => dialog.close());
+    dialog.addEventListener('click', event => { if (event.target === dialog) dialog.close(); });
+    if (!document.documentElement.dataset.gpPhotoViewerBound) {
+      document.documentElement.dataset.gpPhotoViewerBound = '1';
+      document.addEventListener('click', event => {
+        const trigger = event.target.closest('[data-gp-photo-open]');
+        if (!trigger || trigger.disabled) return;
+        const image = trigger.querySelector('img');
+        const source = image?.dataset.photoBlobUrl || image?.currentSrc || image?.src || '';
+        if (!source) return;
+        const viewer = ensureTicketPhotoViewer();
+        const fullImage = viewer.querySelector('[data-gp-photo-viewer-image]');
+        fullImage.src = source;
+        fullImage.alt = image?.alt || 'Full-size ticket attachment';
+        if (!viewer.open) viewer.showModal();
+      });
+    }
+    return dialog;
+  }
+
+  async function loadTicketPhotoThumbnails(root = document) {
+    if (!root) return;
+    ensureTicketPhotoViewer();
+    const images = [];
+    if (root.matches?.('img[data-ticket-photo-url]')) images.push(root);
+    root.querySelectorAll?.('img[data-ticket-photo-url]').forEach(image => images.push(image));
+    await Promise.all(images.map(async image => {
+      if (image.dataset.photoLoading === '1' || image.dataset.photoLoaded === '1') return;
+      image.dataset.photoLoading = '1';
+      const photoUrl = image.dataset.ticketPhotoUrl || '';
+      try {
+        const requestUrl = new URL(photoUrl, location.href);
+        const headers = requestUrl.origin === location.origin ? { 'X-GP-Tab-ID': getTabSessionId() } : {};
+        const response = await fetch(requestUrl.href, {
+          method: 'GET', credentials: 'same-origin', cache: 'no-store', headers
+        });
+        if (!response.ok) throw new Error(`Photo request failed (${response.status}).`);
+        const blob = await response.blob();
+        if (!blob.size || (blob.type && !blob.type.startsWith('image/'))) throw new Error('The attachment is not a displayable image.');
+        const objectUrl = URL.createObjectURL(blob);
+        image.dataset.photoBlobUrl = objectUrl;
+        image.src = objectUrl;
+        image.dataset.photoLoaded = '1';
+        const trigger = image.closest('[data-gp-photo-open]');
+        if (trigger) {
+          trigger.disabled = false;
+          trigger.querySelector('.gp-photo-loading')?.remove();
+        }
+      } catch (error) {
+        image.alt = 'Photo could not be loaded';
+        image.classList.add('gp-photo-load-error');
+        const trigger = image.closest('[data-gp-photo-open]');
+        if (trigger) {
+          trigger.disabled = true;
+          const status = trigger.querySelector('.gp-photo-loading');
+          if (status) status.textContent = 'Photo unavailable';
+          trigger.title = error.message || 'Photo could not be loaded';
+        }
+      } finally {
+        image.dataset.photoLoading = '0';
+      }
+    }));
+  }
+
+  function renderLocalPhotoPreviews(input, preview, files, maxPhotos, existingCount = 0) {
+    (input.__gpPreviewObjectUrls || []).forEach(url => URL.revokeObjectURL(url));
+    input.__gpPreviewObjectUrls = [];
+    if (!files.length) { preview.replaceChildren(); return; }
+    const photos = files.filter(file => file.type.startsWith('image/') || isTicketPhotoName(file.name));
+    if (existingCount + photos.length > maxPhotos) {
+      input.value = '';
+      preview.replaceChildren();
+      toast(`This ticket already has ${existingCount} photo(s). Only ${Math.max(0, maxPhotos - existingCount)} more photo(s) can be added.`, 'error');
+      return;
+    }
+    if (files.some(file => file.size > 25 * 1024 * 1024)) {
+      input.value = '';
+      preview.replaceChildren();
+      toast('Each photo/file must be 25 MB or smaller.', 'error');
+      return;
+    }
+    const markup = files.map(file => {
+      if (!(file.type.startsWith('image/') || isTicketPhotoName(file.name))) return `<span class="gp-photo-file-label">${esc(file.name)}</span>`;
+      const objectUrl = URL.createObjectURL(file);
+      input.__gpPreviewObjectUrls.push(objectUrl);
+      return `<button class="note-photo-link gp-photo-trigger" type="button" data-gp-photo-open title="Click to view ${esc(file.name)}"><img class="note-photo-thumb" src="${objectUrl}" alt="${esc(file.name)}"></button>`;
+    }).join('');
+    preview.innerHTML = markup;
+    ensureTicketPhotoViewer();
+  }
+
+  function previewTicketAttachments(input, form = null) {
+    if (!input) return;
+    const preview = input.closest('.field')?.querySelector('[data-ticket-attachment-preview]');
+    if (!preview) return;
+    const existingCount = Number(form?.dataset.gpExistingAttachmentPhotoCount || 0);
+    renderLocalPhotoPreviews(input, preview, [...(input.files || [])], 10, existingCount);
+  }
+
+  function previewNoteAttachments(input, ticket = null) {
+    if (!input) return;
+    const preview = input.closest('.note-attachment-field')?.querySelector('[data-note-attachment-preview]');
+    if (!preview) return;
+    const files = [...(input.files || [])];
+    const currentCount = Number(ticket?.photo_attachment_count || 0);
+    renderLocalPhotoPreviews(input, preview, files, 10, currentCount);
+    const hint = input.closest('.note-attachment-field')?.querySelector('.field-hint');
+    if (hint) hint.textContent = `Up to ${Math.max(0, 10 - currentCount)} more photos for this ticket · 25 MB per photo`;
+  }
+
+  async function uploadNoteAttachments(form, ticketId, ticket = null) {
+    const input = form.querySelector('[data-note-attachments]');
+    const files = [...(input?.files || [])];
+    const currentCount = Number(ticket?.photo_attachment_count || 0);
+    if (files.length && currentCount + files.length > 10) {
+      throw new Error(`This ticket already has ${currentCount} photo(s). A maximum of 10 photos is allowed across the entire ticket, including other notes.`);
+    }
+    const uploaded = [];
+    for (const file of files) {
+      if (file.size > 25 * 1024 * 1024) throw new Error(`${file.name} is larger than 25 MB.`);
+      if (!file.type.startsWith('image/')) throw new Error('Only photo files can be attached to notes.');
+      const dataUrl = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result || ''));
+        reader.onerror = () => reject(new Error(`Could not read ${file.name}.`));
+        reader.readAsDataURL(file);
+      });
+      const result = await api('/api/ticket-attachments/upload', {
+        method: 'POST',
+        body: JSON.stringify({ filename: file.name, content_type: file.type, content_base64: String(dataUrl).split(',').pop() || '', ticket_id: String(ticketId) })
+      });
+      if (result?.url) uploaded.push(result.url);
+    }
+    return uploaded.join('\n');
+  }
+
   function renderReplies(replies, ticket) {
     let host = document.querySelector('[data-replies]');
     let section = host?.closest('section.card') || [...document.querySelectorAll('section.card')].find(s => /conversation|repl|activity/i.test(s.textContent));
     if (!section) { const main = document.querySelector('main'); if (!main) return; section = document.createElement('section'); section.className = 'card'; section.innerHTML = '<div class="card-head"><h2>Conversation</h2></div><div class="card-body"><div data-replies></div></div>'; const form = getMainForm(); if (form) form.closest('section.card')?.before(section); else main.append(section); }
     if (!host || !section.contains(host)) { host = section.querySelector('[data-replies]'); }
     if (!host) { host = document.createElement('div'); host.dataset.replies = ''; section.querySelector('.card-body')?.prepend(host); }
-    host.innerHTML = `<div class="item-list">${replies.length ? replies.map(r => `<div class="item" style="align-items:flex-start"><div><strong>${esc(r.user_name)} ${r.is_internal ? '<span class="badge high">Internal note · Staff only</span>' : ''}</strong><small>${esc(new Date(r.created_at).toLocaleString())}</small><p style="margin:8px 0 0;white-space:pre-wrap">${esc(r.body)}</p></div></div>`).join('') : '<p class="subtitle">No replies yet.</p>'}</div>`;
+    host.innerHTML = `<div class="item-list">${replies.length ? replies.map(r => { const photos = String(r.attachment_reference || '').split(/\r?\n/).filter(Boolean); const photoHtml = photos.map(url => `<button class="note-photo-link gp-photo-trigger" type="button" data-gp-photo-open title="Click to view full photo" disabled><img class="note-photo-thumb" data-ticket-photo-url="${esc(url)}" alt="Note attachment" loading="lazy"><span class="gp-photo-loading">Loading…</span></button>`).join(''); return `<div class="item" style="align-items:flex-start"><div><strong>${esc(r.user_name)} ${r.is_internal ? '<span class="badge high">Internal note · Staff only</span>' : ''}</strong><small>${esc(new Date(r.created_at).toLocaleString())}</small><p style="margin:8px 0 0;white-space:pre-wrap">${esc(r.body)}</p>${photoHtml ? `<div class="note-photo-list">${photoHtml}</div>` : ''}</div></div>`; }).join('') : '<p class="subtitle">No replies yet.</p>'}</div>`;
+    loadTicketPhotoThumbnails(host);
   }
   function startTicketReplyRefresh(ticketId, ticket, getCurrentReplies, setCurrentReplies) {
     let checking = false;
@@ -3899,7 +4310,7 @@
         ['Customer Company', project.customer_name], ['Project Code', project.project_code],
         ['Project Name', project.project_name], ['Project Manager', project.project_manager],
         ...(currentUser?.role === 'customer' ? [] : [['Project Status', project.status], ['Record Status', project.active === false ? 'Deactivated' : 'Active']]),
-        ['Project Date', project.date], ['Start Date', project.start_date], ['End Date', project.end_date]
+        ['Start Date', project.start_date], ['End Date', project.end_date]
       ];
       const detailSubtitle = main?.querySelector('[data-project-subtitle]');
       if (detailSubtitle && currentUser?.role === 'customer') detailSubtitle.textContent = 'Project information';
@@ -4144,20 +4555,36 @@
     const subtitle = document.querySelector('[data-asset-subtitle]');
     const back = document.querySelector('[data-asset-back]');
     const edit = document.querySelector('[data-asset-edit]');
-    if (back) back.href = currentUser?.role === 'customer' ? 'user-assets.html' : 'assets.html';
-    if (!idParam) {
+    const isCustomer = String(currentUser?.role || '').toLowerCase() === 'customer';
+    const assetReference = String(params.get('asset_tag') || bareRouteReference || idParam || '').trim();
+    if (back) {
+      back.href = isCustomer ? 'user-assets.html' : 'assets.html';
+      back.textContent = isCustomer ? '← Back to My Assets' : '← Back to Assets';
+      if (isCustomer && !back.dataset.gpMyAssetsNavigationBound) {
+        back.dataset.gpMyAssetsNavigationBound = '1';
+        back.addEventListener('click', event => {
+          event.preventDefault();
+          location.assign('user-assets.html');
+        });
+      }
+    }
+    if (!assetReference) {
       if (host) host.innerHTML = '<p class="notice warning">Open an asset from My Assets to view its details.</p>';
       return;
     }
     try {
-      const result = await api(`/api/assets/${encodeURIComponent(idParam)}/maintenance-history`);
+      const result = await api(`/api/assets/${encodeURIComponent(assetReference)}/maintenance-history`);
       const asset = result.asset || {};
-      if (currentUser?.role === 'customer') {
+      if (isCustomer) {
         document.querySelector('[data-asset-maintenance-status-heading]')?.remove();
       }
       if (title) title.textContent = asset.asset_name || 'Asset details';
-      if (subtitle) subtitle.textContent = [asset.asset_tag, asset.customer_name].filter(Boolean).join(' · ');
-      if (back) back.textContent = currentUser?.role === 'customer' ? '← Back to My Assets' : '← Back to Assets';
+      // Customer users already know which company account they are signed into.
+      // Keep the company name visible to Admin/Agent, but omit it from the customer view.
+      if (subtitle) subtitle.textContent = (isCustomer
+        ? [asset.asset_tag]
+        : [asset.asset_tag, asset.customer_name]).filter(Boolean).join(' · ');
+      if (back) back.textContent = isCustomer ? '← Back to My Assets' : '← Back to Assets';
       if (edit) {
         if (currentUser?.role === 'admin') edit.href = `add-asset.html?id=${encodeURIComponent(asset.asset_id)}`;
         else edit.remove();
@@ -4176,7 +4603,18 @@
         ['Service Catalog', asset.service_names],
       ];
       if (host) {
-        host.innerHTML = `<div class="form-grid">${fields.map(([label, value]) => `
+        const seenAssetStatus = new Set();
+        const roleVisibleFields = isCustomer
+          ? fields.filter(([label]) => String(label || '').trim().toLowerCase() !== 'customer / company')
+          : fields;
+        const uniqueFields = roleVisibleFields.filter(([label]) => {
+          const normalizedLabel = String(label || '').trim().toLowerCase();
+          if (normalizedLabel !== 'asset status') return true;
+          if (seenAssetStatus.has(normalizedLabel)) return false;
+          seenAssetStatus.add(normalizedLabel);
+          return true;
+        });
+        host.innerHTML = `<div class="form-grid">${uniqueFields.map(([label, value]) => `
           <div class="field"><label>${esc(label)}</label><strong>${esc(value || '—')}</strong></div>`).join('')}
           <div class="field full"><label>Notes</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(asset.note || 'No additional notes recorded.')}</div></div>
         </div>`;
@@ -4194,7 +4632,7 @@
           const tr = document.createElement('tr');
           const dateValue = entry.created_at ? new Date(entry.created_at).toLocaleString() : '—';
           const ticketLink = ticketHref({ ticket_code: entry.ticket_code });
-          const statusCell = currentUser?.role === 'customer' ? '' : `<td>${badge(entry.status || '—')}</td>`;
+          const statusCell = isCustomer ? '' : `<td>${badge(entry.status || '—')}</td>`;
           tr.innerHTML = `<td><a class="ticket-id" href="${esc(ticketLink)}">${esc(entry.ticket_code || '—')}</a></td>
             <td><strong>${esc(entry.subject || 'Maintenance request')}</strong>${entry.description ? `<span class="sub-cell">${esc(entry.description)}</span>` : ''}</td>
             <td>${esc(entry.service_name || 'Service request')}</td>
@@ -5313,6 +5751,18 @@
     if (file === 'add-role.html') await handleRoleForm();
     if (pageResource[file] && file !== 'audit-log.html') await loadList(pageResource[file]);
     if (file === 'audit-log.html') await handleAuditPage();
+    if (['tickets.html', 'my-tickets.html'].includes(file)) {
+      const refreshTicketRegister = () => {
+        if (document.visibilityState === 'visible' && typeof window.__gpRefreshTicketRegister === 'function') {
+          window.__gpRefreshTicketRegister();
+        }
+      };
+      // Sync changes from other roles without requiring users to reload manually.
+      window.setInterval(refreshTicketRegister, 15000);
+      window.addEventListener('focus', refreshTicketRegister);
+      window.addEventListener('pageshow', refreshTicketRegister);
+      document.addEventListener('visibilitychange', refreshTicketRegister);
+    }
     if (['dashboard.html', 'admin-dashboard.html', 'agent-dashboard.html', 'user-dashboard.html'].includes(file)) {
       await refreshDashboard();
       window.setInterval(() => { if (document.visibilityState === 'visible') refreshDashboard(); }, 15000);

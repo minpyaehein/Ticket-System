@@ -13,7 +13,7 @@
         if (role === 'admin' || role === 'agent' || role === 'customer') {
           document.documentElement.classList.add('gp-role-' + role);
         }
-      } catch (_) {}
+      } catch (_) { }
     })();
   </script>
 </head>
@@ -46,7 +46,7 @@
           <strong class="gp-sidebar-account-email" data-sidebar-account-email>Loading account…</strong>
           <small class="gp-sidebar-account-name" data-sidebar-account-name></small>
           <div class="gp-sidebar-actions">
-            
+
             <button type="button" class="logout-link gp-sidebar-action" data-reset-my-2fa>Reset 2FA</button>
             <a href="login.html" class="logout-link gp-sidebar-action" data-logout>Sign Out ↗</a>
           </div>
@@ -69,7 +69,7 @@
           if (nameNode) nameNode.textContent = (name || 'Signed-in user') + ' · ' + role.toUpperCase();
           if (avatar) avatar.textContent = (name || email).split(/\s+/).filter(Boolean).map(function (part) { return part.charAt(0); }).join('').slice(0, 2).toUpperCase() || 'GP';
           profile.classList.add('gp-profile-cached');
-        } catch (_) {}
+        } catch (_) { }
       })();
     </script>
 
@@ -84,7 +84,7 @@
 
         </div>
       </header>
-      <div class="breadcrumb" data-customer-breadcrumb><a href="customers.html">Customers</a> / Loading customer…</div>
+
       <div class="inline" style="justify-content:space-between;margin-bottom:16px">
         <div><span class="badge status-neutral" data-customer-active>Loading status…</span></div><a
           class="btn btn-primary" href="add-customer.html">Edit customer</a>

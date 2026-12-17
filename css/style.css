@@ -398,6 +398,63 @@ h1 {
     padding: 17px 18px 18px
 }
 
+.filter-toolbar {
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 12px;
+}
+
+.filter-toolbar .filter-grid {
+    display: flex;
+    flex: 0 0 auto;
+    width: 100%;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 12px;
+}
+
+.filter-toolbar .field {
+    flex: 1 1 150px;
+    min-width: 145px;
+}
+
+.filter-toolbar .filter-actions,
+.filter-toolbar .audit-filter-actions {
+    display: flex;
+    flex: 0 0 auto;
+    align-self: flex-start;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 8px;
+    margin: 0 !important;
+}
+
+.filter-toolbar .filter-actions > *,
+.filter-toolbar .audit-filter-actions > *,
+.audit-filter-actions > * {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 38px;
+    height: 38px;
+    box-sizing: border-box;
+}
+
+.filter-toolbar input:not([type="checkbox"]),
+.filter-toolbar select,
+.filter-toolbar button,
+.filter-toolbar .btn,
+.audit-filter-grid input,
+.audit-filter-grid select,
+.audit-filter-actions .btn {
+    height: 38px;
+    min-height: 38px;
+    box-sizing: border-box;
+}
+
 .filter-grid {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
@@ -1625,6 +1682,27 @@ select[multiple].select {
     cursor: not-allowed;
 }
 
+
+/* Ticket history and note photo attachments */
+.ticket-history-scroll {
+    max-height: 360px;
+    overflow-y: auto;
+    display: grid;
+    gap: 12px;
+    padding-right: 4px;
+}
+.ticket-history-entry {
+    display: grid;
+    gap: 3px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+}
+.ticket-history-entry:last-child { border-bottom: 0; padding-bottom: 0; }
+.ticket-history-entry strong { font-size: 12px; }
+.ticket-history-entry small { color: var(--muted); font-size: 11px; }
+.note-photo-list { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.note-photo-thumb { width: 92px; height: 76px; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); }
+.note-attachment-preview { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; color: var(--muted); font-size: 11px; }
 
 /* Email setup helpers and staff-only notes */
 .field-help {
@@ -3352,3 +3430,106 @@ html:not(.gp-role-admin) a[href^="add-"] { display: none !important; }
 /* SLA target timestamps and live countdowns */
 .gp-sla-target-value { display: flex; flex-direction: column; align-items: flex-end; gap: 3px; text-align: right; }
 .gp-sla-target-value .sub-cell { display: block; }
+
+/* Keep every module's filter controls on their own consistently aligned row. */
+.filter-toolbar {
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+}
+
+.filter-toolbar .filter-grid {
+    width: 100%;
+}
+
+.filter-toolbar .filter-actions,
+.filter-toolbar .audit-filter-actions,
+.gp-register-filter-card .filter-actions,
+#audit-filter-form .audit-filter-actions {
+    display: flex;
+    align-self: flex-start;
+    justify-content: flex-start !important;
+    align-items: center;
+    flex: 0 0 auto;
+    width: auto;
+    gap: 8px;
+    margin: 0 !important;
+}
+
+.filter-toolbar .filter-actions > *,
+.filter-toolbar .audit-filter-actions > *,
+.gp-register-filter-card .filter-actions > *,
+#audit-filter-form .audit-filter-actions > *,
+.filter-toolbar > button,
+.filter-toolbar > a {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: 0 0 auto;
+    min-width: 112px;
+    min-height: 38px;
+    height: 38px;
+    box-sizing: border-box;
+}
+
+
+
+/* Ticket photo thumbnails use authenticated fetches so tab-bound sessions can display them. */
+.note-photo-list { align-items: flex-start; }
+.gp-photo-trigger {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    border: 0;
+    font: inherit;
+    color: inherit;
+    overflow: hidden;
+    background: var(--surface, #fff);
+    cursor: zoom-in;
+}
+.gp-photo-trigger:disabled { cursor: wait; opacity: .72; }
+.gp-photo-trigger .note-photo-thumb { display: block; }
+.gp-photo-loading {
+    position: absolute;
+    inset: auto 0 0;
+    padding: 3px 4px;
+    color: #fff;
+    background: rgba(0, 0, 0, .62);
+    font-size: 9px;
+    text-align: center;
+}
+.gp-photo-trigger:has(.note-photo-thumb[src^="blob:"]) .gp-photo-loading { display: none; }
+.gp-photo-load-error { opacity: .35; }
+.ticket-attachment-preview { margin-top: 10px; }
+.gp-photo-file-label { display: inline-flex; align-items: center; padding: 6px 9px; border: 1px solid var(--line); border-radius: 7px; font-size: 11px; }
+.gp-photo-viewer {
+    position: fixed;
+    margin: auto;
+    width: min(94vw, 1200px);
+    max-width: 94vw;
+    max-height: 94vh;
+    padding: 42px 14px 14px;
+    border: 1px solid var(--line);
+    border-radius: 14px;
+    background: rgba(12, 16, 24, .98);
+    color: #fff;
+    overflow: auto;
+}
+.gp-photo-viewer::backdrop { background: rgba(0, 0, 0, .82); }
+.gp-photo-viewer img { display: block; max-width: 100%; max-height: calc(94vh - 64px); width: auto; height: auto; margin: 0 auto; object-fit: contain; }
+.gp-photo-viewer-close {
+    position: absolute;
+    top: 7px;
+    right: 9px;
+    width: 32px;
+    height: 32px;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(255,255,255,.15);
+    color: #fff;
+    font-size: 24px;
+    line-height: 1;
+    cursor: pointer;
+}
