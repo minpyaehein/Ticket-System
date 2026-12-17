@@ -8182,14 +8182,16 @@ def create_resource(
         ):
             related_id = data.get(key)
             if related_id:
-                related = db.get(related_model, related_id)
-                belongs_to_customer = (
-                    _asset_belongs_to_customer(db, related, cust_id)
-                    if key == "asset_id"
-                    else bool(
+                if key == "asset_id":
+                    related_asset = db.get(Asset, related_id)
+                    belongs_to_customer = _asset_belongs_to_customer(
+                        db, related_asset, cust_id
+                    )
+                else:
+                    related = db.get(related_model, related_id)
+                    belongs_to_customer = bool(
                         related and getattr(related, "customer_id", None) == cust_id
                     )
-                )
                 if not belongs_to_customer:
                     raise HTTPException(
                         status_code=422,
