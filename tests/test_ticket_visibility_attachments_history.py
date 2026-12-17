@@ -47,17 +47,33 @@ def test_ticket_list_defaults_to_fourteen_days_and_explicit_dates_search_history
             entity="",
             from_date="",
             to_date="",
-            limit=None, offset=0, db=db, actor=actor,
-            customer_id=None, company_id=None, customer_ids=None, customer=None,
+            limit=None,
+            offset=0,
+            db=db,
+            actor=actor,
+            customer_id=None,
+            company_id=None,
+            customer_ids=None,
+            customer=None,
         )
         assert {row["ticket_id"] for row in default_rows} == {recent.ticket_id}
 
         historical_rows = main.list_resource(
-            "tickets", request, search="", action="", entity="",
+            "tickets",
+            request,
+            search="",
+            action="",
+            entity="",
             from_date=(datetime.utcnow() - timedelta(days=31)).date().isoformat(),
             to_date=(datetime.utcnow() - timedelta(days=29)).date().isoformat(),
-            limit=None, offset=0, db=db, actor=actor,
-            customer_id=None, company_id=None, customer_ids=None, customer=None,
+            limit=None,
+            offset=0,
+            db=db,
+            actor=actor,
+            customer_id=None,
+            company_id=None,
+            customer_ids=None,
+            customer=None,
         )
         assert {row["ticket_id"] for row in historical_rows} == {old.ticket_id}
     finally:
@@ -110,8 +126,7 @@ def test_ticket_photo_limit_counts_ticket_attachments_and_all_notes_together():
             body="Public note",
             is_internal=False,
             attachment_reference="\n".join(
-                f"/api/ticket-attachments/{i + 20:032x}_public{i}.jpg"
-                for i in range(2)
+                f"/api/ticket-attachments/{i + 20:032x}_public{i}.jpg" for i in range(2)
             ),
         )
         second_note = main.TicketReply(
@@ -319,40 +334,42 @@ def test_customer_reply_and_history_hide_internal_note_attachments_and_logs():
         internal_url = (
             "/api/ticket-attachments/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_internal.jpg"
         )
-        db.add_all([
-            main.TicketReply(
-                ticket_id=ticket.ticket_id,
-                user_id=customer_user.user_id,
-                body="Public",
-                is_internal=False,
-                attachment_reference=public_url,
-            ),
-            main.TicketReply(
-                ticket_id=ticket.ticket_id,
-                user_id=customer_user.user_id,
-                body="Internal",
-                is_internal=True,
-                attachment_reference=internal_url,
-            ),
-            main.AuditLog(
-                user_id=customer_user.user_id,
-                user_name="Customer User",
-                actor_role="customer",
-                action="REPLY",
-                module="Tickets",
-                entity_id=str(ticket.ticket_id),
-                details="Public reply",
-            ),
-            main.AuditLog(
-                user_id=customer_user.user_id,
-                user_name="Agent User",
-                actor_role="agent",
-                action="INTERNAL_NOTE",
-                module="Tickets",
-                entity_id=str(ticket.ticket_id),
-                details="Internal note added",
-            ),
-        ])
+        db.add_all(
+            [
+                main.TicketReply(
+                    ticket_id=ticket.ticket_id,
+                    user_id=customer_user.user_id,
+                    body="Public",
+                    is_internal=False,
+                    attachment_reference=public_url,
+                ),
+                main.TicketReply(
+                    ticket_id=ticket.ticket_id,
+                    user_id=customer_user.user_id,
+                    body="Internal",
+                    is_internal=True,
+                    attachment_reference=internal_url,
+                ),
+                main.AuditLog(
+                    user_id=customer_user.user_id,
+                    user_name="Customer User",
+                    actor_role="customer",
+                    action="REPLY",
+                    module="Tickets",
+                    entity_id=str(ticket.ticket_id),
+                    details="Public reply",
+                ),
+                main.AuditLog(
+                    user_id=customer_user.user_id,
+                    user_name="Agent User",
+                    actor_role="agent",
+                    action="INTERNAL_NOTE",
+                    module="Tickets",
+                    entity_id=str(ticket.ticket_id),
+                    details="Internal note added",
+                ),
+            ]
+        )
         db.commit()
         actor = {"role": "customer", "user_id": customer_user.user_id}
         replies = main.list_ticket_replies(ticket.ticket_id, db=db, actor=actor)

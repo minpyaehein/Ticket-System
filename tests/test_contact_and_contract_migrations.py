@@ -221,9 +221,7 @@ def test_fastapi_server_renders_role_specific_sidebar_before_client_javascript()
 
 
 def test_ticket_tables_and_details_render_live_ticket_status():
-    tickets_html = Path(main.BASE_DIR / "tickets.html").read_text(
-        encoding="utf-8"
-    )
+    tickets_html = Path(main.BASE_DIR / "tickets.html").read_text(encoding="utf-8")
     customer_tickets_html = Path(main.BASE_DIR / "my-tickets.html").read_text(
         encoding="utf-8"
     )
@@ -233,9 +231,7 @@ def test_ticket_tables_and_details_render_live_ticket_status():
     customer_ticket_detail_html = Path(
         main.BASE_DIR / "user-ticket-detail.html"
     ).read_text(encoding="utf-8")
-    app_js = Path(main.BASE_DIR / "js" / "app.js").read_text(
-        encoding="utf-8"
-    )
+    app_js = Path(main.BASE_DIR / "js" / "app.js").read_text(encoding="utf-8")
 
     # Both staff and customer ticket registers display the Status column.
     assert "<th>Status</th>" in tickets_html
