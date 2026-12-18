@@ -1,6 +1,14 @@
 /* Golden Pride: keeps the supplied HTML/CSS pages and connects them to FastAPI/PostgreSQL. */
 (() => {
   'use strict';
+  // Reset My Device is retired from the account sidebar for every role.
+  // Hide it before the page can paint, then remove the stale HTML control
+  // after authentication so refreshes and cached role navigation cannot restore it.
+  const resetDeviceStyle = document.createElement('style');
+  resetDeviceStyle.id = 'gp-hide-reset-my-device';
+  resetDeviceStyle.textContent = '[data-reset-my-device]{display:none!important;visibility:hidden!important}';
+  (document.head || document.documentElement).appendChild(resetDeviceStyle);
+
   // The browser uses extensionless page URLs, while the existing frontend logic
   // continues to use the corresponding .html filename as its internal page ID.
   const currentPathPage = (location.pathname.split('/').pop() || 'login').toLowerCase();
@@ -1117,6 +1125,9 @@
       location.replace(`ticket-detail?${encodeURIComponent(ticketLookupParam || idParam)}`);
       return false;
     }
+    // Remove any legacy Reset My Device markup before rebuilding role UI.
+    // This runs for Admin, Agent and Customer on every protected page load.
+    document.querySelectorAll('[data-reset-my-device]').forEach(button => button.remove());
     document.documentElement.classList.remove('gp-role-admin', 'gp-role-agent', 'gp-role-customer');
     document.documentElement.classList.add(`gp-role-${role}`);
     configureRoleNavigation(role);
@@ -3836,6 +3847,18 @@
 
   async function handleTicketDetail() {
     const form = getMainForm();
+    // Keep the staff ticket page free of prototype values while the API loads.
+    // Agents must never see the assignment summary; their property control is
+    // limited to Status below. Admin assignment management remains unchanged.
+    const assignedSummaryField = document.querySelector('[data-ticket-assigned-summary]');
+    if (currentUser?.role !== 'admin' && assignedSummaryField) {
+      assignedSummaryField.hidden = true;
+      assignedSummaryField.style.display = 'none';
+    }
+    // Keep the entire properties form out of the first paint. The page CSS
+    // styles forms explicitly and can override the browser's default [hidden]
+    // rule, so use an inline important display guard until role filtering ends.
+    if (form) { form.hidden = true; form.style.setProperty('display', 'none', 'important'); }
     if (!ticketLookupParam) {
       const notice = document.createElement('div'); notice.className = 'notice warning'; notice.textContent = 'Open a ticket using View from the ticket register so its ticket number is included.';
       document.querySelector('.breadcrumb')?.after(notice);
@@ -3844,8 +3867,32 @@
     }
     try {
       const ticket = await api(`/api/tickets/${encodeURIComponent(ticketLookupParam)}`);
+      // Do not reveal the form yet. Agent-only field filtering must finish
+      // before the browser is allowed to paint the form.
       document.querySelectorAll('.breadcrumb').forEach(b => { if (b.textContent.toLowerCase().includes('ticket')) b.innerHTML = `<a href="tickets.html">Tickets</a> / ${esc(ticket.ticket_code)}`; });
       const h1 = document.querySelector('main h1'); if (h1) h1.textContent = `Ticket ${ticket.ticket_code}`;
+      const headerTicketCode = document.querySelector('[data-ticket-code]');
+      if (headerTicketCode) headerTicketCode.textContent = ticket.ticket_code || `TKT-${ticket.ticket_id}`;
+      const headerStatus = document.querySelector('[data-ticket-status]');
+      if (headerStatus) {
+        const rawStatus = normalStatus(ticket.status || 'Open').replace(/\s+/g, ' ');
+        const statusLabel = ({
+          'open': 'Open',
+          'in progress': 'In Progress',
+          'pending': 'Pending Customer',
+          'pending customer': 'Pending Customer',
+          'waiting for customer': 'Pending Customer',
+          'resolved': 'Resolved',
+          'closed': 'Closed'
+        })[rawStatus] || String(ticket.status || 'Open');
+        const holder = document.createElement('span');
+        holder.innerHTML = badge(statusLabel);
+        const statusBadge = holder.firstElementChild;
+        if (statusBadge) {
+          statusBadge.dataset.ticketStatus = '';
+          headerStatus.replaceWith(statusBadge);
+        }
+      }
       const editLink = [...document.querySelectorAll('a')].find(a => /edit ticket/i.test(a.textContent));
       if (editLink) editLink.remove();
       // Keep Ticket Properties available to staff. Admins can manage ticket
@@ -3863,6 +3910,12 @@
         const fields = [...headerCard.querySelectorAll('.form-grid .field')];
         const values = [ticket.customer_name, ticket.project_name, ticket.contract_code || ticket.contract_name, ticket.service_name || ticket.type, ticket.team_name || '—', ticket.assigned || 'Unassigned', ticket.asset_tag];
         fields.forEach((field, i) => { const strong = field.querySelector('strong'); if (strong && values[i] !== undefined) strong.textContent = values[i] || '—'; });
+        const assignedSummary = headerCard.querySelector('[data-ticket-assigned-summary]');
+        if (assignedSummary) {
+          const hideAssignment = currentUser?.role !== 'admin';
+          assignedSummary.hidden = hideAssignment;
+          assignedSummary.style.display = hideAssignment ? 'none' : '';
+        }
       }
       renderTicketSlaOverview(ticket);
       const staffRightColumn = [...document.querySelectorAll('main .two-col > div')][1];
@@ -3948,6 +4001,12 @@
           } catch (e) { toast(e.message, 'error'); }
           finally { form.dataset.gpSubmitting = '0'; if (save && save.isConnected) { save.disabled = false; save.textContent = oldText; } }
         });
+      }
+      // Reveal only after role-specific controls are finalized. In particular,
+      // Agents never get a frame in which the Assigned To control is visible.
+      if (form && ['admin', 'agent'].includes(currentUser?.role)) {
+        form.hidden = false;
+        form.style.removeProperty('display');
       }
     } catch (e) {
       toast(e.message, 'error');
