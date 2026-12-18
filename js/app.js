@@ -515,14 +515,27 @@
   const fmtDate = value => {
     if (!value) return '—';
     const s = String(value).slice(0, 10);
-    const d = new Date(`${s}T00:00:00`);
-    return Number.isNaN(d.getTime()) ? esc(value) : d.toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: '2-digit' });
+    const d = new Date(`${s}T00:00:00Z`);
+    return Number.isNaN(d.getTime()) ? esc(value) : new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Yangon', year: 'numeric', month: 'short', day: '2-digit' }).format(d);
+  };
+  // Database timestamps are stored as UTC-naive for backward compatibility.
+  // Treat timezone-less API timestamps as UTC, then ALWAYS render in Myanmar time.
+  const parseApiTimestamp = value => {
+    if (!value) return null;
+    const raw = String(value).trim();
+    const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(raw);
+    const d = new Date(hasZone ? raw : `${raw.replace(' ', 'T')}Z`);
+    return Number.isNaN(d.getTime()) ? null : d;
   };
   const fmtMyanmarDateTime = value => {
     if (!value) return '—';
-    const d = new Date(value);
-    if (Number.isNaN(d.getTime())) return String(value);
-    return `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Yangon', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: true }).format(d)} MMT`;
+    const d = parseApiTimestamp(value);
+    if (!d) return String(value);
+    return `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Yangon', year: 'numeric', month: 'short', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(d)} MMT`;
+  };
+  const fmtMyanmarTime = value => {
+    const d = parseApiTimestamp(value);
+    return d ? `${new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Yangon', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: true }).format(d)} MMT` : '—';
   };
   const badge = value => {
     const v = String(value || '—');
@@ -1327,7 +1340,7 @@
         if (!data.items?.length) { const empty = document.createElement('div'); empty.className = 'gp-notification-empty'; empty.textContent = 'No notifications yet.'; list.appendChild(empty); return; }
         data.items.forEach(item => {
           const button = document.createElement('button'); button.type = 'button'; button.className = 'gp-notification-item' + (!item.is_read ? ' unread' : '');
-          const when = item.created_at ? new Date(item.created_at).toLocaleString() : '';
+          const when = item.created_at ? fmtMyanmarDateTime(item.created_at) : '';
           button.innerHTML = `<strong>${esc(item.title)}</strong><small>${esc(when)}${item.actor_name ? ' · ' + esc(item.actor_name) : ''}</small><span>${esc(item.message)}</span>`;
           button.addEventListener('click', async () => {
             try { await api(`/api/notifications/${item.notification_id}/read`, { method: 'POST' }); } catch (_) { }
@@ -2316,7 +2329,7 @@
       }
     }
     if (resource === 'audit-logs') {
-      if (h.includes('timestamp') || h === 'date') return `<span class="audit-date">${esc(row.created_at ? new Date(row.created_at).toLocaleString() : '—')}</span>`;
+      if (h.includes('timestamp') || h === 'date') return `<span class="audit-date">${esc(row.created_at ? fmtMyanmarDateTime(row.created_at) : '—')}</span>`;
       if (h === 'customer' || h === 'user' || h === 'user name') return `<div class="audit-user"><strong>${esc(row.user_name || 'System')}</strong><span class="sub-cell">${esc(row.actor_role || 'system')}</span></div>`;
       if (h === 'action') return `<span class="audit-action-pill">${esc(row.action || '—')}</span>`;
       if (h === 'module' || h === 'entity') return `<div class="audit-entity">${esc(row.module || '—')}<span class="sub-cell">${esc(row.entity_label || row.entity_id || '')}</span></div>`;
@@ -2816,7 +2829,7 @@
       else if (label.includes('ticket')) strong.textContent = stats.tickets_total ?? 0;
     });
     const refreshed = document.querySelector('[data-dashboard-refreshed]');
-    if (refreshed) refreshed.textContent = `Live data · Updated ${new Date(stats.refreshed_at || Date.now()).toLocaleTimeString()}`;
+    if (refreshed) refreshed.textContent = `Live data · Updated ${fmtMyanmarTime(stats.refreshed_at || new Date().toISOString())}`;
     renderDashboardStatusChart(stats.monthly_breakdown || []);
     renderDashboardModuleOverview(stats.module_overview || []);
     renderDashboardOverview('[data-dashboard-agent-overview]', stats.agents_overview || [], 'agent');
@@ -3058,7 +3071,7 @@
           if (expected === 'unassigned' && assigned && assigned !== 'unassigned' && assigned !== '—') return false;
           if (expected === 'sla at risk') {
             if (!row.due_date || ['resolved', 'closed'].includes(status)) return false;
-            const due = new Date(String(row.due_date).slice(0, 10) + 'T23:59:59');
+            const due = new Date(String(row.due_date).slice(0, 10) + 'T17:29:59Z');
             if (Number.isNaN(due.getTime()) || due.getTime() > Date.now() + 24 * 60 * 60 * 1000) return false;
           }
           continue;
@@ -3710,7 +3723,7 @@
   }
 
   function formatSlaCountdown(targetValue) {
-    const target = new Date(targetValue);
+    const target = parseApiTimestamp(targetValue) || new Date(targetValue);
     if (!targetValue || Number.isNaN(target.getTime())) return 'Not configured';
     const delta = target.getTime() - Date.now();
     let seconds = Math.floor(Math.abs(delta) / 1000);
@@ -3737,7 +3750,7 @@
     const resolutionDuration = ticket.sla_resolution_duration || '—';
     const targetRow = (label, value, key) => `
       <div class="item"><span>${label}</span><div class="gp-sla-target-value">
-        <strong data-sla-target="${key}">${value ? esc(new Date(value).toLocaleString()) : '—'}</strong>
+        <strong data-sla-target="${key}">${value ? esc(fmtMyanmarDateTime(value)) : '—'}</strong>
         <small class="sub-cell" data-sla-countdown="${key}">${value ? esc(formatSlaCountdown(value)) : 'No SLA Plan Assigned'}</small>
       </div></div>`;
     body.innerHTML = `
@@ -3774,9 +3787,9 @@
     try {
       const history = await api(`/api/tickets/${ticket.ticket_id}/history`);
       const items = card.querySelector('[data-ticket-history-items]');
-      const assignedAt = history.assigned_at ? new Date(history.assigned_at).toLocaleString() : '—';
+      const assignedAt = history.assigned_at ? fmtMyanmarDateTime(history.assigned_at) : '—';
       const assignment = `<div class="ticket-history-entry"><strong>Assigned Agent</strong><small>${esc(history.assigned_agent || 'Unassigned')}</small></div><div class="ticket-history-entry"><strong>Assigned Time</strong><small>${esc(assignedAt)}</small></div>`;
-      const feed = (history.items || []).map(item => `<div class="ticket-history-entry"><strong>${esc(item.details || item.action || 'Ticket updated')}</strong><small>${esc(item.actor_name || 'System')} · ${esc(item.actor_role || 'system')} · ${esc(item.created_at ? new Date(item.created_at).toLocaleString() : '—')}</small></div>`).join('');
+      const feed = (history.items || []).map(item => `<div class="ticket-history-entry"><strong>${esc(item.details || item.action || 'Ticket updated')}</strong><small>${esc(item.actor_name || 'System')} · ${esc(item.actor_role || 'system')} · ${esc(item.created_at ? fmtMyanmarDateTime(item.created_at) : '—')}</small></div>`).join('');
       items.innerHTML = assignment + (feed || '<p class="subtitle">No ticket activity has been recorded.</p>');
     } catch (error) {
       const items = card.querySelector('[data-ticket-history-items]');
@@ -3845,7 +3858,7 @@
       headings.forEach(h => { if (/Database connection|Ticket information|Ticket details/i.test(h.textContent)) h.textContent = ticket.subject || 'Ticket details'; });
       const headerCard = [...document.querySelectorAll('.card')].find(c => c.querySelector('h2')?.textContent === (ticket.subject || ''));
       if (headerCard) {
-        const meta = headerCard.querySelector('.card-head p'); if (meta) meta.textContent = `Created ${fmtDate(ticket.date)}${ticket.updated_at ? ` · Last updated ${new Date(ticket.updated_at).toLocaleString()}` : ''}`;
+        const meta = headerCard.querySelector('.card-head p'); if (meta) meta.textContent = `Created ${fmtDate(ticket.date)}${ticket.updated_at ? ` · Last updated ${fmtMyanmarDateTime(ticket.updated_at)}` : ''}`;
         const notice = headerCard.querySelector('.notice'); if (notice) notice.textContent = ticket.description || 'No description was provided for this ticket.';
         const fields = [...headerCard.querySelectorAll('.form-grid .field')];
         const values = [ticket.customer_name, ticket.project_name, ticket.contract_code || ticket.contract_name, ticket.service_name || ticket.type, ticket.team_name || '—', ticket.assigned || 'Unassigned', ticket.asset_tag];
@@ -4019,7 +4032,7 @@
       const attachmentHtml = ticketAttachmentGalleryHtml(ticket.attachment_reference);
       const detailCard = document.createElement('section');
       detailCard.className = 'card gp-customer-ticket-details';
-      detailCard.innerHTML = `<div class="card-head"><div><h2>Ticket details</h2><p class="subtitle">Complete information for your support request.</p></div></div><div class="card-body"><div class="form-grid"><div class="field"><label>Ticket Number</label><strong>${esc(ticket.ticket_code || '—')}</strong></div><div class="field"><label>Ticket Status</label><div data-ticket-status-detail>${badge(ticket.status || 'Open')}</div></div><div class="field"><label>Priority</label><strong>${esc(ticket.priority || '—')}</strong></div><div class="field"><label>Customer Company</label><strong>${esc(ticket.customer_name || '—')}</strong></div><div class="field"><label>Project</label><strong>${esc(ticket.project_name || '—')}</strong></div><div class="field"><label>Contact</label><strong>${esc(ticket.contact_name || '—')}</strong></div><div class="field"><label>Contract</label><strong>${esc(ticket.contract_code || ticket.contract_name || '—')}</strong></div><div class="field"><label>Support Plan</label><strong>${esc(ticket.plan_name || '—')}</strong></div><div class="field"><label>Request Type</label><strong>${esc(ticket.service_name || ticket.type || '—')}</strong></div><div class="field"><label>Assigned To</label><strong>${esc(ticket.assigned || 'Service Desk')}</strong></div><div class="field"><label>Created</label><strong>${esc(ticket.created_at ? new Date(ticket.created_at).toLocaleString() : ticket.date || '—')}</strong></div><div class="field"><label>Last Updated</label><strong>${esc(ticket.updated_at ? new Date(ticket.updated_at).toLocaleString() : '—')}</strong></div><div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(ticket.description || 'No description provided.')}</div></div><div class="field full"><label>Files and Photos</label><div>${attachmentHtml}</div></div></div></div>`;
+      detailCard.innerHTML = `<div class="card-head"><div><h2>Ticket details</h2><p class="subtitle">Complete information for your support request.</p></div></div><div class="card-body"><div class="form-grid"><div class="field"><label>Ticket Number</label><strong>${esc(ticket.ticket_code || '—')}</strong></div><div class="field"><label>Ticket Status</label><div data-ticket-status-detail>${badge(ticket.status || 'Open')}</div></div><div class="field"><label>Priority</label><strong>${esc(ticket.priority || '—')}</strong></div><div class="field"><label>Customer Company</label><strong>${esc(ticket.customer_name || '—')}</strong></div><div class="field"><label>Project</label><strong>${esc(ticket.project_name || '—')}</strong></div><div class="field"><label>Contact</label><strong>${esc(ticket.contact_name || '—')}</strong></div><div class="field"><label>Contract</label><strong>${esc(ticket.contract_code || ticket.contract_name || '—')}</strong></div><div class="field"><label>Support Plan</label><strong>${esc(ticket.plan_name || '—')}</strong></div><div class="field"><label>Request Type</label><strong>${esc(ticket.service_name || ticket.type || '—')}</strong></div><div class="field"><label>Assigned To</label><strong>${esc(ticket.assigned || 'Service Desk')}</strong></div><div class="field"><label>Created</label><strong>${esc(ticket.created_at ? fmtMyanmarDateTime(ticket.created_at) : ticket.date || '—')}</strong></div><div class="field"><label>Last Updated</label><strong>${esc(ticket.updated_at ? fmtMyanmarDateTime(ticket.updated_at) : '—')}</strong></div><div class="field full"><label>Description</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(ticket.description || 'No description provided.')}</div></div><div class="field full"><label>Files and Photos</label><div>${attachmentHtml}</div></div></div></div>`;
       const twoCol = document.querySelector('main .two-col');
       if (twoCol && !document.querySelector('.gp-customer-ticket-details')) twoCol.parentNode.insertBefore(detailCard, twoCol);
       loadTicketPhotoThumbnails(detailCard);
@@ -4271,7 +4284,7 @@
     if (!section) { const main = document.querySelector('main'); if (!main) return; section = document.createElement('section'); section.className = 'card'; section.innerHTML = '<div class="card-head"><h2>Conversation</h2></div><div class="card-body"><div data-replies></div></div>'; const form = getMainForm(); if (form) form.closest('section.card')?.before(section); else main.append(section); }
     if (!host || !section.contains(host)) { host = section.querySelector('[data-replies]'); }
     if (!host) { host = document.createElement('div'); host.dataset.replies = ''; section.querySelector('.card-body')?.prepend(host); }
-    host.innerHTML = `<div class="item-list">${replies.length ? replies.map(r => { const photos = String(r.attachment_reference || '').split(/\r?\n/).filter(Boolean); const photoHtml = photos.map(url => `<button class="note-photo-link gp-photo-trigger" type="button" data-gp-photo-open title="Click to view full photo" disabled><img class="note-photo-thumb" data-ticket-photo-url="${esc(url)}" alt="Note attachment" loading="lazy"><span class="gp-photo-loading">Loading…</span></button>`).join(''); return `<div class="item" style="align-items:flex-start"><div><strong>${esc(r.user_name)} ${r.is_internal ? '<span class="badge high">Internal note · Staff only</span>' : ''}</strong><small>${esc(new Date(r.created_at).toLocaleString())}</small><p style="margin:8px 0 0;white-space:pre-wrap">${esc(r.body)}</p>${photoHtml ? `<div class="note-photo-list">${photoHtml}</div>` : ''}</div></div>`; }).join('') : '<p class="subtitle">No replies yet.</p>'}</div>`;
+    host.innerHTML = `<div class="item-list">${replies.length ? replies.map(r => { const photos = String(r.attachment_reference || '').split(/\r?\n/).filter(Boolean); const photoHtml = photos.map(url => `<button class="note-photo-link gp-photo-trigger" type="button" data-gp-photo-open title="Click to view full photo" disabled><img class="note-photo-thumb" data-ticket-photo-url="${esc(url)}" alt="Note attachment" loading="lazy"><span class="gp-photo-loading">Loading…</span></button>`).join(''); return `<div class="item" style="align-items:flex-start"><div><strong>${esc(r.user_name)} ${r.is_internal ? '<span class="badge high">Internal note · Staff only</span>' : ''}</strong><small>${esc(fmtMyanmarDateTime(r.created_at))}</small><p style="margin:8px 0 0;white-space:pre-wrap">${esc(r.body)}</p>${photoHtml ? `<div class="note-photo-list">${photoHtml}</div>` : ''}</div></div>`; }).join('') : '<p class="subtitle">No replies yet.</p>'}</div>`;
     loadTicketPhotoThumbnails(host);
   }
   function startTicketReplyRefresh(ticketId, ticket, getCurrentReplies, setCurrentReplies) {
@@ -4543,7 +4556,7 @@
     renderRelated('assets', assets, 'asset_name', row => `${row.asset_tag || 'Asset'} · ${row.status || '—'}`, row => 'assets.html');
     renderRelated('tickets', tickets, 'subject', row => `${row.ticket_code || 'Ticket'} · ${row.status || '—'}`, row => `ticket-detail?${encodeURIComponent(row.ticket_code || `TKT-${row.ticket_id}`)}`);
     const updated = document.querySelector('[data-customer-last-updated]');
-    if (updated) updated.textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    if (updated) updated.textContent = `Updated ${fmtMyanmarTime(new Date().toISOString())}`;
   }
 
   async function handleAssetDetail() {
@@ -4630,7 +4643,7 @@
         historyBody.replaceChildren();
         maintenance.forEach(entry => {
           const tr = document.createElement('tr');
-          const dateValue = entry.created_at ? new Date(entry.created_at).toLocaleString() : '—';
+          const dateValue = entry.created_at ? fmtMyanmarDateTime(entry.created_at) : '—';
           const ticketLink = ticketHref({ ticket_code: entry.ticket_code });
           const statusCell = isCustomer ? '' : `<td>${badge(entry.status || '—')}</td>`;
           tr.innerHTML = `<td><a class="ticket-id" href="${esc(ticketLink)}">${esc(entry.ticket_code || '—')}</a></td>
@@ -5205,7 +5218,7 @@
       return String(value);
     };
     const changeHtml = rows.length ? `<div class="table-wrap"><table class="audit-change-grid"><thead><tr><th>Field</th><th>Previous value</th><th>New value</th></tr></thead><tbody>${rows.map(([key, change]) => `<tr><td><strong>${esc(key.replace(/_/g, ' '))}</strong></td><td><pre style="white-space:pre-wrap;margin:0;font:inherit">${esc(valueText(change?.from))}</pre></td><td><pre style="white-space:pre-wrap;margin:0;font:inherit">${esc(valueText(change?.to))}</pre></td></tr>`).join('')}</tbody></table></div>` : `<div class="audit-empty">No field-by-field change data was recorded for this activity.</div>`;
-    dialog.innerHTML = `<div class="audit-dialog-head" style="display:flex;justify-content:space-between;align-items:center;padding:18px 22px;border-bottom:1px solid #e8edf4;position:sticky;top:0;background:#fff;z-index:2"><div><strong>Audit Log Details</strong><div class="subtitle">Record #${esc(row.audit_id)}</div></div><button type="button" class="btn btn-sm" data-audit-close>Close ×</button></div><div class="audit-dialog-body" style="padding:22px;display:grid;gap:16px"><div class="form-grid" style="margin-bottom:18px"><div class="field"><label>Date &amp; Time</label><strong>${esc(row.created_at ? new Date(row.created_at).toLocaleString() : '—')}</strong></div><div class="field"><label>User / Role</label><strong>${esc(row.user_name || 'System')} · ${esc(row.actor_role || 'system')}</strong></div><div class="field"><label>Action</label><strong>${esc(row.action || '—')}</strong></div><div class="field"><label>Module</label><strong>${esc(row.module || '—')}</strong></div><div class="field"><label>Entity</label><strong>${esc(row.entity_label || row.entity_id || '—')}</strong></div><div class="field"><label>IP Address</label><strong>${esc(row.ip_address || '—')}</strong></div></div><div class="field"><label>Activity Summary</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(row.details || 'No additional summary was saved.')}</div></div><div class="field" style="margin-top:18px"><label>Field Changes</label>${changeHtml}</div></div>`;
+    dialog.innerHTML = `<div class="audit-dialog-head" style="display:flex;justify-content:space-between;align-items:center;padding:18px 22px;border-bottom:1px solid #e8edf4;position:sticky;top:0;background:#fff;z-index:2"><div><strong>Audit Log Details</strong><div class="subtitle">Record #${esc(row.audit_id)}</div></div><button type="button" class="btn btn-sm" data-audit-close>Close ×</button></div><div class="audit-dialog-body" style="padding:22px;display:grid;gap:16px"><div class="form-grid" style="margin-bottom:18px"><div class="field"><label>Date &amp; Time</label><strong>${esc(row.created_at ? fmtMyanmarDateTime(row.created_at) : '—')}</strong></div><div class="field"><label>User / Role</label><strong>${esc(row.user_name || 'System')} · ${esc(row.actor_role || 'system')}</strong></div><div class="field"><label>Action</label><strong>${esc(row.action || '—')}</strong></div><div class="field"><label>Module</label><strong>${esc(row.module || '—')}</strong></div><div class="field"><label>Entity</label><strong>${esc(row.entity_label || row.entity_id || '—')}</strong></div><div class="field"><label>IP Address</label><strong>${esc(row.ip_address || '—')}</strong></div></div><div class="field"><label>Activity Summary</label><div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(row.details || 'No additional summary was saved.')}</div></div><div class="field" style="margin-top:18px"><label>Field Changes</label>${changeHtml}</div></div>`;
     dialog.querySelector('[data-audit-close]')?.addEventListener('click', () => { try { dialog.close(); } catch (_) { dialog.removeAttribute('open'); } });
     if (!dialog.open) { try { if (typeof dialog.showModal === 'function') dialog.showModal(); else dialog.setAttribute('open', ''); } catch (_) { dialog.setAttribute('open', ''); dialog.style.position = 'fixed'; dialog.style.inset = '8% auto auto 50%'; dialog.style.transform = 'translateX(-50%)'; dialog.style.zIndex = '10050'; } }
   }

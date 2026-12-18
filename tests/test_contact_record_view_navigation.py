@@ -132,5 +132,5 @@ def test_frontend_remembers_the_clicked_contact_route_and_returns_to_its_company
         in app_js
     )
     assert "clickedContactContextMatches" in main_py
-    assert "20261215-agent-activation-admin-only-1" in contacts_html
-    assert "20261215-agent-activation-admin-only-1" in detail_html
+    assert "20261218-myanmar-time-1" in contacts_html
+    assert "20261218-myanmar-time-1" in detail_html

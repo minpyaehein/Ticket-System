@@ -85,6 +85,8 @@ APP_BASE_URL = os.getenv("APP_BASE_URL", "").strip().rstrip("/")
 engine_options: dict[str, Any] = {"pool_pre_ping": True}
 if DATABASE_URL.startswith("sqlite"):
     engine_options["connect_args"] = {"check_same_thread": False}
+if DATABASE_URL.startswith("postgresql"):
+    engine_options["connect_args"] = {"options": "-c timezone=UTC"}
 engine = create_engine(DATABASE_URL, **engine_options)
 SessionLocal = sessionmaker(bind=engine, autoflush=False, expire_on_commit=False)
 # Persistent secret used to encrypt TOTP authenticator secrets at rest.
@@ -475,7 +477,7 @@ class Ticket(Base):
     )
     priority: Mapped[str] = mapped_column(String(30), default="Medium", nullable=False)
     assigned: Mapped[str | None] = mapped_column(String(160))
-    date: Mapped[date] = mapped_column(Date, default=date.today, nullable=False)
+    date: Mapped[date] = mapped_column(Date, default=yangon_today, nullable=False)
     due_date: Mapped[DataType | None] = mapped_column(Date)
     attachment_reference: Mapped[str | None] = mapped_column(Text)
     created_by_id: Mapped[int | None] = mapped_column(
@@ -2113,7 +2115,7 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
     elif resource == "tickets":
         item["ticket_code"] = (
             item.get("ticket_code")
-            or f"TKT-{(item.get('date') or date.today()).year}-{item['ticket_id']:03d}"
+            or f"TKT-{(item.get('date') or yangon_today()).year}-{item['ticket_id']:03d}"
         )
         customer = (
             db.get(Customer, item.get("customer_id"))
@@ -2176,7 +2178,7 @@ def serialize_row(db: Session, resource: str, row: Any) -> dict[str, Any]:
         )
         assigned_agent = _ticket_assigned_agent(db, row)
         sla_start = item.get("created_at") or datetime.combine(
-            item.get("date") or date.today(), time.min
+            item.get("date") or yangon_today(), time.min
         )
         response_target = (
             _sla_target_datetime(sla_start, sla_plan.response_sla, sla_plan)
@@ -8510,7 +8512,7 @@ def resolve_resource_record(db: Session, resource: str, item_ref: str) -> Any | 
                     for candidate in uncoded_tickets
                     if (
                         (
-                            f"TKT-{(candidate.date or date.today()).year}-"
+                            f"TKT-{(candidate.date or yangon_today()).year}-"
                             f"{candidate.ticket_id:03d}"
                         ).casefold()
                         == reference.casefold()
@@ -10333,8 +10335,8 @@ def _parse_sla_minutes(value: str | None, plan: Plan) -> float | None:
             1,
             int(
                 (
-                    datetime.combine(date.today(), end)
-                    - datetime.combine(date.today(), start)
+                    datetime.combine(yangon_today(), end)
+                    - datetime.combine(yangon_today(), start)
                 ).total_seconds()
                 // 60
             ),
